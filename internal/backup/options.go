@@ -34,7 +34,6 @@ type Options struct {
 	StateRoot   string
 	StateDBPath string
 	DocumentDir string
-	ArchiveTemp string
 	StatusPath  string
 	LogPath     string
 	Trigger     string
@@ -84,7 +83,6 @@ func OptionsFromEnv(lookup func(string) (string, bool)) Options {
 		StateRoot:   state,
 		StateDBPath: db,
 		DocumentDir: get("DOCUMENT_STATE_ROOT", filepath.Join(state, "documents")),
-		ArchiveTemp: strings.TrimSpace(get("BACKUP_ARCHIVE_TEMP_DIR", "/tmp")),
 		StatusPath:  strings.TrimSpace(get("BACKUP_STATUS_FILE", DefaultStatusPath)),
 		LogPath:     strings.TrimSpace(get("BACKUP_LOG_FILE", DefaultLogPath)),
 		Trigger:     trigger,

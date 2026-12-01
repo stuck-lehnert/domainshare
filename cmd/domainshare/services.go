@@ -23,6 +23,7 @@ func runService(ctx context.Context, command string, args []string) error {
 	var native *bool
 	var role *string
 	var slot *string
+	var resume *bool
 	switch command {
 	case "http-setup":
 		address = flags.String("listen", "0.0.0.0:80", "HTTP setup listener")
@@ -38,6 +39,7 @@ func runService(ctx context.Context, command string, args []string) error {
 		role = flags.String("role", "combined", "container role: combined, management, or samba")
 	case "backup":
 		slot = flags.String("slot", "", "run at most once for this scheduled UTC hour (YYYY-MM-DDTHH)")
+		resume = flags.Bool("resume", false, "continue a pending backup without starting a new one")
 	}
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -75,7 +77,10 @@ func runService(ctx context.Context, command string, args []string) error {
 	case "audit-collector":
 		return runAuditCollector(ctx, store)
 	case "backup":
-		return runBackup(ctx, store, *slot)
+		if *resume && *slot != "" {
+			return errors.New("backup --resume and --slot cannot be combined")
+		}
+		return runBackup(ctx, store, *slot, *resume)
 	case "trash-cleanup":
 		return runTrashCleanup(ctx, store)
 	case "reconcile":

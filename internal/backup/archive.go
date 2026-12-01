@@ -10,12 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 const (
 	trashDirectory    = ".trash"
 	officeLockPattern = "~$*"
+	archiveVolumeSize = 256 << 20
 )
 
 func excludesRootTrash(destination string) bool {
@@ -53,7 +55,7 @@ func onlyMissingWarnings(output string) bool {
 	return true
 }
 
-func makeArchive(ctx context.Context, source, archive, password string, log *runLogger) (bool, error) {
+func makeArchive(ctx context.Context, source, archive, password string, volumeSize int64, log *runLogger) (bool, error) {
 	if err := validatePassword(password); err != nil {
 		return false, err
 	}
@@ -67,6 +69,11 @@ func makeArchive(ctx context.Context, source, archive, password string, log *run
 	}
 
 	args := []string{"a", "-t7z", "-m0=lzma2", "-mx=5", "-mmt=on", "-ms=off"}
+	first := archive
+	if volumeSize > 0 {
+		args = append(args, "-v"+strconv.FormatInt(volumeSize, 10)+"b")
+		first += ".001"
+	}
 	if password != "" {
 		args = append(args, "-mhe=on", "-p")
 	}
@@ -79,19 +86,19 @@ func makeArchive(ctx context.Context, source, archive, password string, log *run
 		cmd.Stdin = strings.NewReader(password + "\n")
 	}
 	result := runCaptured(cmd)
-	if result.err == nil {
-		return true, nil
-	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
 	missing := result.code() == 1 && onlyMissingWarnings(result.stderr)
 	if missing {
-		if info, err := os.Stat(archive); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Stat(first); err == nil && info.Mode().IsRegular() {
 			log.print("Skipped files that disappeared while archiving %s", source)
-			return true, nil
+			return true, finishArchive(archive, first)
 		}
+	}
+	if result.err == nil {
+		return true, finishArchive(archive, first)
 	}
 
 	var startError *os.PathError
@@ -105,23 +112,16 @@ func makeArchive(ctx context.Context, source, archive, password string, log *run
 	return false, fmt.Errorf("unable to archive %s: %w", source, result.failure("7z"))
 }
 
-func newArchiveStage(parent, prefix, leaf string) (temp string, stage string, err error) {
-	if parent != "" {
-		if err := os.MkdirAll(parent, 0700); err != nil {
-			return "", "", err
-		}
+func finishArchive(archive, first string) error {
+	if first == archive {
+		return nil
 	}
-
-	temp, err = os.MkdirTemp(parent, prefix)
-	if err != nil {
-		return "", "", err
+	if _, err := os.Lstat(archive + ".002"); errors.Is(err, fs.ErrNotExist) {
+		// A single volume is itself a normal .7z archive.
+		return os.Rename(first, archive)
+	} else {
+		return err
 	}
-	stage = filepath.Join(temp, leaf)
-	if err := os.Mkdir(stage, 0700); err != nil {
-		_ = os.RemoveAll(temp)
-		return "", "", err
-	}
-	return temp, stage, nil
 }
 
 func readLiveDirectory(path string, log *runLogger) ([]os.DirEntry, error) {
@@ -135,20 +135,10 @@ func readLiveDirectory(path string, log *runLogger) ([]os.DirEntry, error) {
 
 func isOfficeLock(path string) bool { return strings.HasPrefix(filepath.Base(path), "~$") }
 
-func stageGroups(ctx context.Context, source, password, parent string, status *runStatus, log *runLogger) (temp, stage string, err error) {
-	temp, stage, err = newArchiveStage(parent, "backup-groups-", "groups")
-	if err != nil {
-		return "", "", err
-	}
-	defer func(path string) {
-		if err != nil {
-			_ = os.RemoveAll(path)
-		}
-	}(temp)
-
+func stageGroups(ctx context.Context, source, stage, password string, status *runStatus, log *runLogger) error {
 	entries, err := readLiveDirectory(source, log)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 
 	count := 0
@@ -162,20 +152,20 @@ func stageGroups(ctx context.Context, source, password, parent string, status *r
 		if (category != "data" && category != "archive") || !entry.IsDir() {
 			log.print("Preserving additional groups source entry %s", category)
 			if err := copyEntry(ctx, from, to, isOfficeLock, "", log); err != nil {
-				return "", "", err
+				return err
 			}
 			continue
 		}
 
 		n, err := stageGroupCategory(ctx, from, to, category, password, status, log)
 		if err != nil {
-			return "", "", err
+			return err
 		}
 		count += n
 	}
 
 	log.print("Created %d non-solid group archive(s)", count)
-	return temp, stage, nil
+	return nil
 }
 
 func stageGroupCategory(ctx context.Context, from, to, category, password string, status *runStatus, log *runLogger) (int, error) {
@@ -214,7 +204,7 @@ func stageGroupCategory(ctx context.Context, from, to, category, password string
 		if _, err := os.Lstat(target + ".7z"); !errors.Is(err, fs.ErrNotExist) {
 			return 0, fmt.Errorf("backup group archive conflicts with an existing entry: %s", relative)
 		}
-		created, err := makeArchive(ctx, source, target+".7z", password, log)
+		created, err := makeArchive(ctx, source, target+".7z", password, archiveVolumeSize, log)
 		if err != nil {
 			return 0, err
 		}
@@ -225,49 +215,59 @@ func stageGroupCategory(ctx context.Context, from, to, category, password string
 	return count, nil
 }
 
-func stageEncrypted(ctx context.Context, sources []Source, options Options, status *runStatus, log *runLogger) (temp string, staged []Source, err error) {
-	if options.Password == "" {
-		return "", nil, errors.New("BACKUP_ARCHIVE_PASSWORD must be set when encryption is enabled")
-	}
-
-	temp, stage, err := newArchiveStage(options.ArchiveTemp, "backup-encrypted-", "encrypted")
-	if err != nil {
-		return "", nil, err
-	}
-	defer func(path string) {
+func stageEncrypted(ctx context.Context, sources []Source, work string, options Options, status *runStatus, log *runLogger) ([]Source, error) {
+	stage := filepath.Join(work, "encrypted")
+	err := stageCheckpoint(stage, func(output string) error {
+		format := options.KeyFormat
+		if format == "" {
+			format = "7z-aes256"
+		}
+		metadata := struct {
+			Format    string   `json:"format"`
+			KeyID     string   `json:"keyId"`
+			Encrypted bool     `json:"encrypted"`
+			Archives  []string `json:"archives"`
+		}{Format: format, KeyID: options.KeyID, Encrypted: true, Archives: []string{}}
+		for index, source := range sources {
+			name := strings.ReplaceAll(source.Destination, "/", "-") + ".7z"
+			checkpoint := filepath.Join(work, "archive-"+strconv.Itoa(index))
+			if err := stageCheckpoint(checkpoint, func(dir string) error {
+				info, err := os.Stat(source.Path)
+				if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+					log.print("Skipping missing source: %s", source.Path)
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				status.write(map[string]any{"state": "running", "currentSource": source.Destination, "message": "Encrypting " + source.Destination, "activeFiles": []fileProgress{}})
+				_, err = makeArchive(ctx, source.Path, filepath.Join(dir, name), options.Password, archiveVolumeSize, log)
+				return err
+			}); err != nil {
+				return err
+			}
+			entries, err := os.ReadDir(checkpoint)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				file := entry.Name()
+				if err := os.Link(filepath.Join(checkpoint, file), filepath.Join(output, file)); err != nil {
+					return err
+				}
+				if file == name || file == name+".001" {
+					metadata.Archives = append(metadata.Archives, file)
+				}
+			}
+		}
+		data, err := json.Marshal(metadata)
 		if err != nil {
-			_ = os.RemoveAll(path)
+			return err
 		}
-	}(temp)
-
-	format := options.KeyFormat
-	if format == "" {
-		format = "7z-aes256"
-	}
-	metadata := struct {
-		Format    string   `json:"format"`
-		KeyID     string   `json:"keyId"`
-		Encrypted bool     `json:"encrypted"`
-		Archives  []string `json:"archives"`
-	}{Format: format, KeyID: options.KeyID, Encrypted: true, Archives: []string{}}
-	for _, source := range sources {
-		name := strings.ReplaceAll(source.Destination, "/", "-") + ".7z"
-		status.write(map[string]any{"state": "running", "currentSource": source.Destination, "message": "Encrypting " + source.Destination, "activeFiles": []fileProgress{}})
-		created, err := makeArchive(ctx, source.Path, filepath.Join(stage, name), options.Password, log)
-		if err != nil {
-			return "", nil, err
-		}
-		if created {
-			metadata.Archives = append(metadata.Archives, name)
-		}
-	}
-
-	data, err := json.Marshal(metadata)
+		return os.WriteFile(filepath.Join(output, "backup-format.json"), data, 0600)
+	})
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(stage, "backup-format.json"), data, 0600); err != nil {
-		return "", nil, err
-	}
-	return temp, []Source{{stage, "encrypted"}}, nil
+	return []Source{{stage, "encrypted"}}, nil
 }

@@ -79,8 +79,12 @@ func backupOptions(env map[string]string, trigger string) backup.Options {
 	return options
 }
 
-func runBackup(ctx context.Context, store *config.Store, slot string) error {
-	return backup.RunConfigured(ctx, store.Root(), func() (backup.Options, error) {
+func runBackup(ctx context.Context, store *config.Store, slot string, resume bool) error {
+	run := backup.RunConfigured
+	if resume {
+		run = backup.ResumeConfigured
+	}
+	return run(ctx, store.Root(), func() (backup.Options, error) {
 		snapshot, env, err := configuredEnv(ctx, store)
 		if err != nil {
 			return backup.Options{}, err

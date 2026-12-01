@@ -400,7 +400,7 @@ func (b *rsyncBackend) deleteSnapshot(ctx context.Context, snapshot string) erro
 }
 
 func (b *rsyncBackend) syncSource(ctx context.Context, snapshot string, source Source, progress *transferProgress) error {
-	args := []string{"-a", "--delete", "--mkpath", "--progress", "--outbuf=L"}
+	args := []string{"-a", "--delete", "--mkpath", "--partial", "--progress", "--outbuf=L"}
 	if excludesRootTrash(source.Destination) {
 		args = append(args, "--exclude=/"+trashDirectory+"/")
 	}

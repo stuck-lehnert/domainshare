@@ -36,7 +36,7 @@ func TestRunRsyncEncryptedAndCleanup(t *testing.T) {
 		Destination: destination, StateRoot: state,
 		Sources: []Source{{source, "data/private"}}, Retention: RetentionPolicy{Daily: 1},
 		Encrypted: true, Password: key.Password, KeyID: key.KeyID, KeyFormat: key.Format, Namespace: "keys/" + key.KeyID,
-		ProgressInterval: time.Millisecond, ArchiveTemp: t.TempDir(), Trigger: "web",
+		ProgressInterval: time.Millisecond, Trigger: "web",
 		StatusPath: filepath.Join(state, "status.json"), LogPath: filepath.Join(state, "backup.log"),
 		Stdout: io.Discard, Stderr: io.Discard,
 	}
@@ -138,6 +138,77 @@ func TestRunHonorsExistingLock(t *testing.T) {
 	}
 }
 
+func TestRunResumesCheckpointedSnapshot(t *testing.T) {
+	rsync, err := exec.LookPath("rsync")
+	if err != nil {
+		t.Skip("rsync not installed")
+	}
+	destination, remote := localRsync(t)
+	state, bin := t.TempDir(), t.TempDir()
+	release := filepath.Join(bin, "release")
+	wrapper := filepath.Join(bin, "rsync")
+	writeFixture(t, wrapper, `#!/bin/sh
+for arg do
+    case "$arg" in
+        */data/second/) test -f "$BACKUP_TEST_RELEASE" || exit 20 ;;
+    esac
+done
+exec "$BACKUP_TEST_RSYNC" "$@"
+`)
+	if err := os.Chmod(wrapper, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BACKUP_TEST_RSYNC", rsync)
+	t.Setenv("BACKUP_TEST_RELEASE", release)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	first, second := t.TempDir(), t.TempDir()
+	writeFixture(t, filepath.Join(first, "one.txt"), "already transferred")
+	writeFixture(t, filepath.Join(second, "two.txt"), "pending transfer")
+	options := Options{Destination: destination, StateRoot: state, Trigger: "web",
+		Sources:   []Source{{first, "data/first"}, {second, "data/second"}},
+		Retention: RetentionPolicy{Daily: 1}, StatusPath: filepath.Join(state, "status.json"),
+		Stdout: io.Discard, Stderr: io.Discard}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := Run(ctx, options); err == nil {
+		t.Fatal("backup unexpectedly completed before interruption")
+	}
+	job, err := readJob(backupWork(state))
+	if err != nil || job == nil || job.Next != 1 {
+		t.Fatalf("interrupted backup checkpoint: %+v, %v", job, err)
+	}
+	root := filepath.Join(remote, "snapshots", job.Snapshot)
+	assertContents(t, filepath.Join(root, "data/first/one.txt"), "already transferred")
+	if _, err := os.Stat(filepath.Join(root, ".backup_complete")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("interrupted snapshot was published: %v", err)
+	}
+
+	writeFixture(t, filepath.Join(first, "one.txt"), "changed after interruption")
+	writeFixture(t, release, "ready")
+	options.Trigger = "automatic"
+	if err := ResumeConfigured(ctx, state, func() (Options, error) { return options, nil }); err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, filepath.Join(root, "data/first/one.txt"), "already transferred")
+	assertContents(t, filepath.Join(root, "data/second/two.txt"), "pending transfer")
+	if _, err := os.Stat(filepath.Join(root, ".backup_complete")); err != nil {
+		t.Fatal(err)
+	}
+	if HasPendingJob(state) {
+		t.Fatal("completed backup retained its checkpoint")
+	}
+	data, err := os.ReadFile(options.StatusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status struct{ State, Snapshot, Trigger, StartedAt string }
+	if err := json.Unmarshal(data, &status); err != nil ||
+		status.State != "completed" || status.Snapshot != job.Snapshot ||
+		status.StartedAt != job.StartedAt || status.Trigger != job.Trigger {
+		t.Fatalf("resumed backup status: %s (%v)", data, err)
+	}
+}
+
 func TestRunAuthenticatedWebDAV(t *testing.T) {
 	requireCommand(t, "rclone")
 	addr := reserveLoopback(t)
@@ -178,6 +249,76 @@ func TestRunAuthenticatedWebDAV(t *testing.T) {
 	if err != nil || strings.Contains(string(status), password) || !strings.Contains(string(status), "backup-user:***@") {
 		t.Fatalf("unexpected status redaction: %v, %s", err, status)
 	}
+}
+
+func TestRunResumesStagedEncryptedSFTP(t *testing.T) {
+	requireCommand(t, "7z")
+	rclone, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone not installed")
+	}
+	addr := reserveLoopback(t)
+	remote := t.TempDir()
+	const password = "backup-fixture-password"
+	cmd := exec.Command(rclone, "serve", "sftp", remote, "--addr", addr, "--user", "fixture", "--pass", password)
+	startLocalDaemon(t, cmd, addr)
+	destination := (&url.URL{Scheme: "sftp", Host: addr, User: url.UserPassword("fixture", password)}).String()
+	state, bin := t.TempDir(), t.TempDir()
+	release := filepath.Join(bin, "release")
+	wrapper := filepath.Join(bin, "rclone")
+	writeFixture(t, wrapper, `#!/bin/sh
+if [ "$1" = sync ] && [ ! -f "$BACKUP_TEST_RELEASE" ]; then
+    for config do :; done
+    "$BACKUP_TEST_RCLONE" copyto "$2/data-private.7z" "$3/data-private.7z" --config "$config" || exit 21
+    exit 20
+fi
+exec "$BACKUP_TEST_RCLONE" "$@"
+`)
+	if err := os.Chmod(wrapper, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BACKUP_TEST_RCLONE", rclone)
+	t.Setenv("BACKUP_TEST_RELEASE", release)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	private, other := filepath.Join(t.TempDir(), "private"), filepath.Join(t.TempDir(), "other")
+	writeFixture(t, filepath.Join(private, "original.txt"), "already transferred")
+	writeFixture(t, filepath.Join(other, "original.txt"), "checkpointed locally")
+	options := Options{Destination: destination, StateRoot: state, Encrypted: true, Password: pythonArchiveKey,
+		Sources:   []Source{{private, "data/private"}, {other, "other"}},
+		Retention: RetentionPolicy{Daily: 1}, StatusPath: filepath.Join(state, "status.json"),
+		Stdout: io.Discard, Stderr: io.Discard}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := Run(ctx, options); err == nil || !strings.Contains(err.Error(), "exit status 20") {
+		t.Fatalf("expected interruption after the first transfer: %v", err)
+	}
+	job, err := readJob(backupWork(state))
+	if err != nil || job == nil {
+		t.Fatalf("no checkpoint for interrupted encrypted backup: %v", err)
+	}
+	snapshot := filepath.Join(remote, "snapshots", job.Snapshot)
+	firstArchive := filepath.Join(snapshot, "encrypted/data-private.7z")
+	before, err := os.Stat(firstArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(other, "original.txt"), "modified after staging")
+	writeFixture(t, release, "ready")
+	if err := ResumeConfigured(ctx, state, func() (Options, error) { return options, nil }); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(firstArchive)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("completed SFTP transfer was replaced: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(snapshot, ".backup_complete")); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(t.TempDir(), "restored")
+	if err := Restore(ctx, filepath.Join(snapshot, "encrypted/other.7z"), output, pythonArchiveKey); err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, filepath.Join(output, "other/original.txt"), "checkpointed locally")
 }
 
 func localRsync(t *testing.T) (string, string) {

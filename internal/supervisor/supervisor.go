@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stuck-lehnert/domainshare/internal/backup"
 	"github.com/stuck-lehnert/domainshare/internal/config"
 	"github.com/stuck-lehnert/domainshare/internal/securefile"
 	"github.com/stuck-lehnert/domainshare/internal/tlssetup"
@@ -38,6 +39,7 @@ type runner struct {
 	nextRenewal         time.Time
 	lastServiceStatus   string
 	backupAttempt       string
+	backupResumeChecked bool
 	lastReconcile       string
 	lastTrash           string
 }
@@ -315,11 +317,26 @@ func (run *runner) backupTick(ctx context.Context, snapshot config.Snapshot, env
 		run.backup.stop()
 		run.backup = nil
 	}
-	if !backupDue(snapshot, now.Hour()) || run.backup != nil || ctx.Err() != nil {
+	if run.backup != nil || ctx.Err() != nil {
 		return nil
 	}
 
 	slot := now.Format("2006-01-02T15")
+	if run.options.Native && !run.backupResumeChecked && snapshot.Phase == "configured" {
+		run.backupResumeChecked = true
+		if snapshot.Values.String("BACKUP_DESTINATION") != "" && backup.HasPendingJob(run.store.Root()) {
+			child, err := run.launch(environment, nil, run.nativeService("backup", "--resume")...)
+			if err != nil {
+				return fmt.Errorf("resume interrupted backup: %w", err)
+			}
+			run.backup = child
+			run.backupAttempt = slot
+			return nil
+		}
+	}
+	if !backupDue(snapshot, now.Hour()) {
+		return nil
+	}
 	if run.options.Native {
 		if run.backupAttempt == slot {
 			return nil

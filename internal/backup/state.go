@@ -25,10 +25,10 @@ func within(root, path string) (string, bool) {
 	return rel, err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func stageState(ctx context.Context, path string, options Options, log *runLogger) (string, string, error) {
+func stageState(ctx context.Context, path, staged string, options Options, log *runLogger) error {
 	root, err := filepath.Abs(path)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 
 	database := options.StateDBPath
@@ -37,7 +37,7 @@ func stageState(ctx context.Context, path string, options Options, log *runLogge
 	}
 	databaseRel, ok := within(root, database)
 	if !ok || databaseRel == "." {
-		return "", "", errors.New("STATE_DB_PATH must be located below STATE_ROOT")
+		return errors.New("STATE_DB_PATH must be located below STATE_ROOT")
 	}
 
 	document := options.DocumentDir
@@ -56,14 +56,9 @@ func stageState(ctx context.Context, path string, options Options, log *runLogge
 
 	resolved, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return "", "", err
-	}
-	temp, err := os.MkdirTemp("", "backup-state-")
-	if err != nil {
-		return "", "", err
+		return err
 	}
 
-	staged := filepath.Join(temp, "state")
 	err = copyEntry(ctx, resolved, staged, func(name string) bool { return excluded[name] }, "", log)
 	if err == nil {
 		err = snapshotDB(ctx, filepath.Join(resolved, databaseRel), staged, databaseRel)
@@ -71,11 +66,7 @@ func stageState(ctx context.Context, path string, options Options, log *runLogge
 	if err == nil && databaseRel != "configuration.db" {
 		err = snapshotDB(ctx, filepath.Join(resolved, "configuration.db"), staged, "configuration.db")
 	}
-	if err != nil {
-		_ = os.RemoveAll(temp)
-		return "", "", err
-	}
-	return temp, staged, nil
+	return err
 }
 
 func sqliteURI(path, query string) string {

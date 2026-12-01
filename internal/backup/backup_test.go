@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -139,11 +140,10 @@ func TestSnapshotIncludesLiveWALWithoutSidecars(t *testing.T) {
 		writeFixture(t, filepath.Join(state, name), "fixture")
 	}
 	log := newLogger(Options{Stdout: io.Discard, Stderr: io.Discard})
-	temp, stage, err := stageState(ctx, state, Options{StateDBPath: source}, log)
-	if err != nil {
+	stage := filepath.Join(t.TempDir(), "state")
+	if err := stageState(ctx, state, stage, Options{StateDBPath: source}, log); err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(temp)
 	for _, name := range []string{"shares.db", "configuration.db"} {
 		db, err := sql.Open("sqlite", sqliteURI(filepath.Join(stage, name), "mode=ro&immutable=1"))
 		if err != nil {
@@ -174,7 +174,7 @@ func TestArchiveCompatibilityAndRestore(t *testing.T) {
 	writeFixture(t, filepath.Join(source, "~$ignored.docx"), "Office lock")
 	writeFixture(t, filepath.Join(source, ".trash", "hidden.txt"), "Retained trash")
 	log := newLogger(Options{Stdout: io.Discard, Stderr: io.Discard})
-	created, err := makeArchive(ctx, source, archive, pythonArchiveKey, log)
+	created, err := makeArchive(ctx, source, archive, pythonArchiveKey, 0, log)
 	if err != nil || !created {
 		t.Fatalf("creating archive: %t %v", created, err)
 	}
@@ -214,6 +214,37 @@ func TestArchiveCompatibilityAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertContents(t, filepath.Join(root, "legacy-recovery", "Group A", "first.txt"), "Group data")
+}
+
+func TestRestoreEncryptedArchiveVolumes(t *testing.T) {
+	requireCommand(t, "7z")
+	root := t.TempDir()
+	source := filepath.Join(root, "files")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 80*1024)
+	_, _ = rand.New(rand.NewSource(42)).Read(data)
+	if err := os.WriteFile(filepath.Join(source, "payload"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(root, "backup.7z")
+	log := newLogger(Options{Stdout: io.Discard, Stderr: io.Discard})
+	created, err := makeArchive(t.Context(), source, archive, pythonArchiveKey, 16*1024, log)
+	if err != nil || !created {
+		t.Fatalf("create multipart archive: %v, %v", created, err)
+	}
+	if _, err := os.Stat(archive + ".002"); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(root, "restored")
+	if err := Restore(t.Context(), archive+".001", output, pythonArchiveKey); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(output, "files", "payload"))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("multipart recovery returned different content: %v", err)
+	}
 }
 
 func TestMissingArchiveWarningsAreStrict(t *testing.T) {
