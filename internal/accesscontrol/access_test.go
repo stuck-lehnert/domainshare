@@ -356,3 +356,73 @@ func TestACLWalkRejectsSymlinkAndKeepsRetryMarker(t *testing.T) {
 		t.Fatalf("successful recovery did not publish signature: %+v, %v", row, err)
 	}
 }
+
+func TestACLWalkAllowsOtherSQLiteWriters(t *testing.T) {
+	for _, action := range []string{"change", "reconcile", "recover"} {
+		t.Run(action, func(t *testing.T) {
+			s, acl := testService(t)
+			ensure(t, s)
+			folder := filepath.Join(s.cfg.GroupRoot, "Finance")
+			file := filepath.Join(folder, "invoice.txt")
+			writeFixture(t, file)
+			seedFolder(t, s, "Finance", folder)
+			execTest(t, s, `INSERT INTO access_settings VALUES('managed','1');
+				CREATE TABLE unrelated_writes(id INTEGER PRIMARY KEY);`)
+			db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(s.cfg.LockPath), "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			acl.fail = func(name string) bool {
+				if name != file {
+					return false
+				}
+				if _, err := db.ExecContext(t.Context(), "INSERT INTO unrelated_writes VALUES(1)"); err != nil {
+					t.Fatalf("concurrent write during recursive ACL update: %v", err)
+				}
+				_, pending, err := readSetting(t.Context(), db, repairKey)
+				if err != nil || !pending {
+					t.Fatalf("repair journal during ACL update: pending=%v, err=%v", pending, err)
+				}
+				levels, err := effectiveLevels(t.Context(), db, testID)
+				if err != nil || len(levels) != 0 {
+					t.Fatalf("uncommitted permissions visible during ACL update: %v, %v", levels, err)
+				}
+				return false
+			}
+			if action == "change" {
+				_, err = s.ApplyChange(t.Context(), map[string]any{
+					"action": "set-permissions", "id": testID, "permissions": []any{
+						map[string]any{"kind": "user", "principalId": alice, "level": 1},
+					},
+				}, "admin", map[string]Principal{alice: {SAM: "Alice"}})
+			} else {
+				err = s.WithMutation(t.Context(), func(m *Mutation) error {
+					if action == "recover" {
+						execTest(t, s, "INSERT INTO access_settings VALUES(?, '{}')", repairKey)
+						return m.RecoverPending(t.Context())
+					}
+					return m.SyncPermissions(t.Context(), false)
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var count int
+			if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM unrelated_writes").Scan(&count); err != nil || count != 1 {
+				t.Fatalf("concurrent write lost: count=%d, err=%v", count, err)
+			}
+			_, pending, err := readSetting(t.Context(), db, repairKey)
+			if err != nil || pending {
+				t.Fatalf("repair journal after commit: pending=%v, err=%v", pending, err)
+			}
+			if action == "change" {
+				levels, err := s.EffectiveLevels(t.Context(), testID)
+				if err != nil || levels[alice] != 1 {
+					t.Fatalf("updated permissions: %v, %v", levels, err)
+				}
+			}
+		})
+	}
+}

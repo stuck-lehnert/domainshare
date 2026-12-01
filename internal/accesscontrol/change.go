@@ -93,13 +93,24 @@ func (m *Mutation) RecoverPending(ctx context.Context) error {
 		}
 	}
 
+	var created *folderRow
+	if intent.Create != "" {
+		created, err = m.interruptedCreate(ctx, intent.Create)
+		if err != nil {
+			return err
+		}
+	}
+	result, err := m.syncPermissions(ctx, created, nil, true)
+	if err != nil {
+		return err
+	}
 	err = writeTransaction(ctx, m.db, func(db database) error {
-		if intent.Create != "" {
-			if err := m.adoptInterruptedCreate(ctx, db, intent.Create); err != nil {
+		if created != nil {
+			if err := insertFolder(ctx, db, *created); err != nil {
 				return err
 			}
 		}
-		if err := m.syncPermissions(ctx, db, true); err != nil {
+		if err := result.save(ctx, db); err != nil {
 			return err
 		}
 		if err := markDisconnect(ctx, db); err != nil {
@@ -113,38 +124,39 @@ func (m *Mutation) RecoverPending(ctx context.Context) error {
 	return err
 }
 
-func (m *Mutation) adoptInterruptedCreate(ctx context.Context, db database, path string) error {
+func (m *Mutation) interruptedCreate(ctx context.Context, path string) (*folderRow, error) {
 	name, valid := validFolderName(filepath.Base(path))
 	if !valid || !pathsEqualParent(path, m.cfg.GroupRoot) || filepath.Base(path) != name {
-		return errors.New("unsafe pending folder creation")
+		return nil, errors.New("unsafe pending folder creation")
 	}
 	root, err := openDirPath(m.cfg.GroupRoot, false)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer root.Close()
 	found, err := inspectEntry(root, name)
 	if err != nil || !found {
-		return err
+		return nil, err
 	}
 	var known bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM shares WHERE path=?)", path).Scan(&known); err != nil {
-		return err
+	if err := m.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM shares WHERE path=?)", path).Scan(&known); err != nil || known {
+		return nil, err
 	}
-	if known {
-		return nil
+	folder, err := newFolder(name, path)
+	if err != nil {
+		return nil, err
 	}
-	return createFolderRecord(ctx, db, name, path)
+	return &folder, nil
 }
 
 type changePlan struct {
 	action string
 	name   string
 	folder folderRow
-	rules  []Permission
+	rules  []ruleRow
 	intent repairIntent
 }
 
@@ -230,7 +242,8 @@ func (m *Mutation) planChange(ctx context.Context, action, id string, body map[s
 			return plan, Conflict("Zielordner existiert bereits")
 		}
 		plan.name, plan.intent.Create = name, filepath.Join(m.cfg.GroupRoot, name)
-		return plan, nil
+		plan.folder, err = newFolder(name, plan.intent.Create)
+		return plan, err
 	}
 
 	folder, err := findFolder(ctx, m.db, id)
@@ -272,7 +285,7 @@ func parseLevel(value any) (int, bool) {
 	}
 }
 
-func (m *Mutation) validateRules(ctx context.Context, folderID string, value any, current map[string]Principal) ([]Permission, error) {
+func (m *Mutation) validateRules(ctx context.Context, folderID string, value any, current map[string]Principal) ([]ruleRow, error) {
 	input, ok := value.([]any)
 	if !ok {
 		return nil, Invalid("Berechtigungen müssen eine Liste sein")
@@ -286,7 +299,7 @@ func (m *Mutation) validateRules(ctx context.Context, folderID string, value any
 		old[rule.PrincipalID] = rule
 	}
 	seen := map[string]bool{}
-	result := make([]Permission, 0, len(input))
+	result := make([]ruleRow, 0, len(input))
 	for _, item := range input {
 		fields, _ := item.(map[string]any)
 		kind, _ := fields["kind"].(string)
@@ -307,7 +320,12 @@ func (m *Mutation) validateRules(ctx context.Context, folderID string, value any
 		if level != 0 && (directory.IsExcludedUser(user.SAM) || directory.IsExcludedUser(oldRule.SAM)) {
 			return nil, Invalid("Systemkonto kann keine Ordnerberechtigung erhalten")
 		}
-		result = append(result, Permission{Kind: kind, PrincipalID: sid, Level: level})
+		sam := oldRule.SAM
+		if live {
+			sam = user.SAM
+		}
+		result = append(result, ruleRow{FolderID: folderID, SAM: sam,
+			Permission: Permission{Kind: kind, PrincipalID: sid, Level: level}})
 	}
 	return result, nil
 }
@@ -321,23 +339,33 @@ func (m *Mutation) commitChange(ctx context.Context, plan changePlan, actor, det
 		return err
 	}
 
-	var changedPath, aclStarted bool
-	err = writeTransaction(ctx, m.db, func(db database) error {
-		if err := m.applyPlan(ctx, db, plan, &changedPath); err != nil {
-			return err
+	changedPath, err := m.applyFilesystem(ctx, plan)
+	aclStarted := err == nil
+	if aclStarted {
+		folder := plan.folder
+		if len(plan.intent.Move) != 0 {
+			folder.Path, folder.Active, folder.Signature = plan.intent.Move[1], !folder.Active, ""
 		}
-		aclStarted = true
-		if err := m.syncPermissions(ctx, db, false); err != nil {
-			return err
+		var result aclSyncResult
+		result, err = m.syncPermissions(ctx, &folder, plan.rules, false)
+		if err == nil {
+			err = writeTransaction(ctx, m.db, func(db database) error {
+				if err := savePlan(ctx, db, plan, folder); err != nil {
+					return err
+				}
+				if err := result.save(ctx, db); err != nil {
+					return err
+				}
+				if err := markDisconnect(ctx, db); err != nil {
+					return err
+				}
+				if err := recordChange(ctx, db, actor, plan.action, details); err != nil {
+					return err
+				}
+				return clearSetting(ctx, db, repairKey)
+			})
 		}
-		if err := markDisconnect(ctx, db); err != nil {
-			return err
-		}
-		if err := recordChange(ctx, db, actor, plan.action, details); err != nil {
-			return err
-		}
-		return clearSetting(ctx, db, repairKey)
-	})
+	}
 	if err == nil {
 		return nil
 	}
@@ -352,22 +380,51 @@ func (m *Mutation) commitChange(ctx context.Context, plan changePlan, actor, det
 	return err
 }
 
-func (m *Mutation) applyPlan(ctx context.Context, db database, plan changePlan, changedPath *bool) error {
+func (m *Mutation) applyFilesystem(ctx context.Context, plan changePlan) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	switch plan.action {
 	case "create-folder":
 		root, err := openDirPath(m.cfg.GroupRoot, false)
 		if err != nil {
-			return err
+			return false, err
 		}
 		defer root.Close()
 		if err := unix.Mkdirat(int(root.Fd()), plan.name, 0o700); err != nil {
 			if errors.Is(err, unix.EEXIST) {
-				return Conflict("Zielordner existiert bereits")
+				return false, Conflict("Zielordner existiert bereits")
 			}
-			return err
+			return false, err
 		}
-		*changedPath = true
-		return createFolderRecord(ctx, db, plan.name, plan.intent.Create)
+		return true, nil
+	case "set-permissions":
+		return false, nil
+	default:
+		from, err := openDirPath(m.root(plan.folder.Active), false)
+		if err != nil {
+			return false, err
+		}
+		defer from.Close()
+		to, err := openDirPath(m.root(!plan.folder.Active), true)
+		if err != nil {
+			return false, err
+		}
+		defer to.Close()
+		if err := moveFolder(from, filepath.Base(plan.folder.Path), to, plan.name); err != nil {
+			if errors.Is(err, unix.EEXIST) {
+				return false, Conflict("Zielordner existiert bereits")
+			}
+			return false, err
+		}
+		return true, nil
+	}
+}
+
+func savePlan(ctx context.Context, db database, plan changePlan, folder folderRow) error {
+	switch plan.action {
+	case "create-folder":
+		return insertFolder(ctx, db, folder)
 	case "set-permissions":
 		if _, err := db.ExecContext(ctx, "DELETE FROM folder_permissions WHERE folderId=?", plan.folder.ID); err != nil {
 			return err
@@ -379,25 +436,8 @@ func (m *Mutation) applyPlan(ctx context.Context, db database, plan changePlan, 
 		}
 		return nil
 	default:
-		from, err := openDirPath(m.root(plan.folder.Active), false)
-		if err != nil {
-			return err
-		}
-		defer from.Close()
-		to, err := openDirPath(m.root(!plan.folder.Active), true)
-		if err != nil {
-			return err
-		}
-		defer to.Close()
-		if err := moveFolder(from, filepath.Base(plan.folder.Path), to, plan.name); err != nil {
-			if errors.Is(err, unix.EEXIST) {
-				return Conflict("Zielordner existiert bereits")
-			}
-			return err
-		}
-		*changedPath = true
-		_, err = db.ExecContext(ctx, "UPDATE shares SET path=?,isActive=?,aclSignature='' WHERE objectGUID=?",
-			plan.intent.Move[1], !plan.folder.Active, plan.folder.ID)
+		_, err := db.ExecContext(ctx, "UPDATE shares SET path=?,isActive=?,aclSignature='' WHERE objectGUID=?",
+			folder.Path, folder.Active, folder.ID)
 		return err
 	}
 }

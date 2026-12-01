@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/stuck-lehnert/domainshare/internal/directory"
@@ -32,17 +33,12 @@ func (s *Service) folderComponent(row folderRow) (string, error) {
 	return name, nil
 }
 
-func revokeExcluded(ctx context.Context, db database) error {
-	rules, err := readRules(ctx, db, nil)
-	if err != nil {
-		return err
+func revokeExcluded(ctx context.Context, db database, removed []ruleRow) error {
+	if len(removed) == 0 {
+		return nil
 	}
-	removed := []ruleRow{}
 	hadAccess := false
-	for _, rule := range rules {
-		if !directory.IsExcludedUser(rule.SAM) {
-			continue
-		}
+	for _, rule := range removed {
 		if _, err := db.ExecContext(ctx, "DELETE FROM folder_permissions WHERE folderId=? AND principalId=?", rule.FolderID, rule.PrincipalID); err != nil {
 			return err
 		}
@@ -50,10 +46,6 @@ func revokeExcluded(ctx context.Context, db database) error {
 			return err
 		}
 		hadAccess = hadAccess || rule.Level != 0
-		removed = append(removed, rule)
-	}
-	if len(removed) == 0 {
-		return nil
 	}
 	if hadAccess {
 		if err := markDisconnect(ctx, db); err != nil {
@@ -112,101 +104,152 @@ func (m *Mutation) SyncPermissions(ctx context.Context, force bool) error {
 	if err := addSetting(ctx, m.db, repairKey, "{}"); err != nil {
 		return err
 	}
+	result, err := m.syncPermissions(ctx, nil, nil, force)
+	if err != nil {
+		return err
+	}
 	return writeTransaction(ctx, m.db, func(db database) error {
-		if err := m.syncPermissions(ctx, db, force); err != nil {
+		if err := result.save(ctx, db); err != nil {
 			return err
 		}
 		return clearSetting(ctx, db, repairKey)
 	})
 }
 
-func (s *Service) syncPermissions(ctx context.Context, db database, force bool) error {
-	if s.cfg.ACLWriter == nil {
-		return errors.New("managed Samba ACL writer is not configured")
-	}
-	shareRoot, err := sambaacl.NewDescriptor(nil, s.cfg.AdminSID, sambaacl.Options{Directory: true, ShareRoot: true})
-	if err != nil {
-		return err
-	}
-	if err := revokeExcluded(ctx, db); err != nil {
-		return err
-	}
-	folders, err := readFolders(ctx, db, false)
-	if err != nil {
-		return err
-	}
-	active, err := openDirPath(s.cfg.GroupRoot, true)
-	if err != nil {
-		return err
-	}
-	defer active.Close()
-	if err := s.cfg.ACLWriter.SetACLFD(ctx, active, shareRoot); err != nil {
-		return err
-	}
+type aclSyncResult struct {
+	revoked    []ruleRow
+	signatures map[string]string
+}
 
-	force = force || (s.cfg.RepairACLs != nil && s.cfg.RepairACLs())
-	for _, row := range folders {
-		if err := ctx.Err(); err != nil {
+func (result aclSyncResult) save(ctx context.Context, db database) error {
+	if err := revokeExcluded(ctx, db, result.revoked); err != nil {
+		return err
+	}
+	for id, signature := range result.signatures {
+		if _, err := db.ExecContext(ctx, "UPDATE shares SET aclSignature=? WHERE objectGUID=?", signature, id); err != nil {
 			return err
-		}
-		name, err := s.folderComponent(row)
-		if err != nil {
-			return err
-		}
-		levels := map[string]int{}
-		if row.Active {
-			levels, err = effectiveLevels(ctx, db, row.ID)
-			if err != nil {
-				return err
-			}
-		}
-		if err := s.syncFolder(ctx, db, active, row, name, levels, force); err != nil {
-			return fmt.Errorf("sync ACLs for %q: %w", row.Name, err)
 		}
 	}
 	return nil
 }
 
-func (s *Service) syncFolder(ctx context.Context, db database, active *os.File, row folderRow, name string, levels map[string]int, force bool) error {
+// The reconciliation lock serializes policy changes. Keep the recursive
+// filesystem pass outside SQLite transactions so unrelated writers can run.
+func (m *Mutation) syncPermissions(ctx context.Context, changedFolder *folderRow, changedRules []ruleRow, force bool) (aclSyncResult, error) {
+	result := aclSyncResult{signatures: make(map[string]string)}
+	s := m.mutationService
+	if s.cfg.ACLWriter == nil {
+		return result, errors.New("managed Samba ACL writer is not configured")
+	}
+	shareRoot, err := sambaacl.NewDescriptor(nil, s.cfg.AdminSID, sambaacl.Options{Directory: true, ShareRoot: true})
+	if err != nil {
+		return result, err
+	}
+	folders, err := readFolders(ctx, s.db, false)
+	if err != nil {
+		return result, err
+	}
+	if changedFolder != nil {
+		index := slices.IndexFunc(folders, func(folder folderRow) bool { return folder.ID == changedFolder.ID })
+		if index < 0 {
+			folders = append(folders, *changedFolder)
+		} else {
+			folders[index] = *changedFolder
+		}
+	}
+	rules, err := readRules(ctx, s.db, nil)
+	if err != nil {
+		return result, err
+	}
+	if changedRules != nil {
+		rules = slices.DeleteFunc(rules, func(rule ruleRow) bool { return rule.FolderID == changedFolder.ID })
+		rules = append(rules, changedRules...)
+	}
+	levels := make(map[string]map[string]int)
+	dirty := make(map[string]bool)
+	for _, rule := range rules {
+		if directory.IsExcludedUser(rule.SAM) {
+			result.revoked = append(result.revoked, rule)
+			dirty[rule.FolderID] = true
+			continue
+		}
+		if levels[rule.FolderID] == nil {
+			levels[rule.FolderID] = make(map[string]int)
+		}
+		levels[rule.FolderID][rule.PrincipalID] = rule.Level
+	}
+	active, err := openDirPath(s.cfg.GroupRoot, true)
+	if err != nil {
+		return result, err
+	}
+	defer active.Close()
+	if err := s.cfg.ACLWriter.SetACLFD(ctx, active, shareRoot); err != nil {
+		return result, err
+	}
+
+	force = force || (s.cfg.RepairACLs != nil && s.cfg.RepairACLs())
+	for _, row := range folders {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		name, err := s.folderComponent(row)
+		if err != nil {
+			return result, err
+		}
+		var folderLevels map[string]int
+		if row.Active {
+			folderLevels = levels[row.ID]
+		}
+		signature, err := s.syncFolder(ctx, active, row, name, folderLevels, force || dirty[row.ID])
+		if err != nil {
+			return result, fmt.Errorf("sync ACLs for %q: %w", row.Name, err)
+		}
+		if signature != "" {
+			result.signatures[row.ID] = signature
+		}
+	}
+	return result, nil
+}
+
+func (s *Service) syncFolder(ctx context.Context, active *os.File, row folderRow, name string, levels map[string]int, force bool) (string, error) {
 	parent := active
 	if !row.Active {
 		archive, err := openDirPath(s.cfg.ArchiveRoot, true)
 		if err != nil {
-			return err
+			return "", err
 		}
 		defer archive.Close()
 		parent = archive
 	}
 	top, err := sambaacl.NewDescriptor(levels, s.cfg.AdminSID, sambaacl.Options{Directory: true, TopLevel: true})
 	if err != nil {
-		return err
+		return "", err
 	}
 	folder, err := openEntry(parent, name, true, true)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer folder.Close()
 	if err := s.cfg.ACLWriter.SetACLFD(ctx, folder, top); err != nil {
-		return err
+		return "", err
 	}
 	digest := sha256.Sum256([]byte(top.SDDL()))
 	signature := hex.EncodeToString(digest[:])
 	if !force && row.Signature == signature {
-		return nil
+		return "", nil
 	}
 	dirACL, err := sambaacl.NewDescriptor(levels, s.cfg.AdminSID, sambaacl.Options{Directory: true})
 	if err != nil {
-		return err
+		return "", err
 	}
 	fileACL, err := sambaacl.NewDescriptor(levels, s.cfg.AdminSID, sambaacl.Options{})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := s.walkACL(ctx, folder, dirACL, fileACL); err != nil {
-		return err
+		return "", err
 	}
-	_, err = db.ExecContext(ctx, "UPDATE shares SET aclSignature=? WHERE objectGUID=?", signature, row.ID)
-	return err
+	return signature, nil
 }
 
 func (s *Service) walkACL(ctx context.Context, folder *os.File, dirACL, fileACL sambaacl.Descriptor) error {

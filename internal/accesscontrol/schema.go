@@ -182,12 +182,24 @@ func readFolders(ctx context.Context, db queryer, activeOnly bool) ([]folderRow,
 }
 
 func createFolderRecord(ctx context.Context, db database, name, path string) error {
-	id, err := uuid.NewRandom()
+	folder, err := newFolder(name, path)
 	if err != nil {
 		return err
 	}
+	return insertFolder(ctx, db, folder)
+}
+
+func newFolder(name, path string) (folderRow, error) {
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return folderRow{}, err
+	}
+	return folderRow{ID: id.String(), SAM: name, Name: name, Path: path, Active: true}, nil
+}
+
+func insertFolder(ctx context.Context, db database, folder folderRow) error {
 	stamp := timestamp()
-	_, err = db.ExecContext(ctx, `INSERT INTO shares(objectGUID,samAccountName,shareName,path,createdAt,lastSeenAt,isActive,aclSignature)
-		VALUES(?,?,?,?,?,?,1,'')`, id.String(), name, name, path, stamp, stamp)
+	_, err := db.ExecContext(ctx, `INSERT INTO shares(objectGUID,samAccountName,shareName,path,createdAt,lastSeenAt,isActive,aclSignature)
+		VALUES(?,?,?,?,?,?,?,?)`, folder.ID, folder.SAM, folder.Name, folder.Path, stamp, stamp, folder.Active, folder.Signature)
 	return err
 }
