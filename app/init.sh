@@ -607,7 +607,7 @@ install_cron_job() {
   cat > /etc/cron.d/reconcile-shares <<'EOF'
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-*/5 * * * * root source /app/runtime.env && RECONCILE_TRIGGER=automatic /usr/bin/python3 /app/reconcile_shares.py
+*/20 * * * * root source /app/runtime.env && RECONCILE_TRIGGER=automatic /usr/bin/python3 /app/reconcile_shares.py
 17 * * * * root source /app/runtime.env && /usr/bin/python3 /app/trash.py --cleanup
 EOF
 

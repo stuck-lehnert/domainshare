@@ -15,6 +15,7 @@ import (
 
 	"github.com/stuck-lehnert/domainshare/internal/backup"
 	"github.com/stuck-lehnert/domainshare/internal/config"
+	"github.com/stuck-lehnert/domainshare/internal/reconcile"
 	"golang.org/x/sys/unix"
 )
 
@@ -137,7 +138,7 @@ func reconciliationStatus(env map[string]string, logs bool) map[string]any {
 		value["state"], value["phase"], value["percent"] = "waiting", "waiting", 0
 		value["message"] = "No reconciliation has run yet"
 	}
-	value["automaticEnabled"], value["scheduledIntervalMinutes"] = true, 5
+	value["automaticEnabled"], value["scheduledIntervalMinutes"] = true, reconcile.IntervalMinutes
 	if logs {
 		value["log"] = tailLines(pathSetting(env, "RECONCILE_LOG_FILE", "/var/log/reconcile.log"), 150)
 	}

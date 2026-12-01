@@ -184,7 +184,7 @@ class AdministrationActionTests(unittest.TestCase):
         self.assertEqual(payload["phase"], "waiting")
         self.assertEqual(payload["percent"], 0.0)
         self.assertTrue(payload["automaticEnabled"])
-        self.assertEqual(payload["scheduledIntervalMinutes"], 5)
+        self.assertEqual(payload["scheduledIntervalMinutes"], 20)
         self.assertEqual(payload["log"], ["reconcile log"])
 
     @mock.patch("app.web_ui.tail_lines")

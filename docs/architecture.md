@@ -35,7 +35,7 @@ How Samba integration, document search, and activity storage work.
 - Private home creation skips well-known/service accounts by default (including `krbtgt`, `msol_*`, `FileShare_ServiceAcc`).
 - Reconciliation is executed:
   - once on startup
-  - every 5 minutes via cron
+  - every 20 minutes
 - Backup is executed:
   - manually through the Domain Admin web UI or CLI
   - daily at the configured UTC hour when automatic backups are enabled in the UI

@@ -748,7 +748,7 @@ def reconciliation_payload(include_log: bool = True) -> Dict[str, object]:
             }
         )
     value["automaticEnabled"] = True
-    value["scheduledIntervalMinutes"] = 5
+    value["scheduledIntervalMinutes"] = 20
     if include_log:
         value["log"] = tail_lines(RECONCILE_LOG_FILE, 150)
     return value

@@ -110,7 +110,7 @@ For non-admin users, no assignment means no access and level 0 revokes access. E
 
 Level 2 blocks renaming and moving files or directories because SMB requires delete permission for those operations. Applications that save by deleting/replacing a file or renaming a temporary file require level 3. Level 2 still permits overwriting a file’s contents in place.
 
-Saving applies ACL changes recursively when the effective policy changes and disconnects existing Data connections so clients reopen with the new permissions. Changes record the administrator, timestamp, action, and submitted policy in `access_changes`. The five-minute reconciler repairs folder roots and recovers interrupted access updates; `REPAIR_DATA_ACLS=1` forces a full repair.
+Saving applies ACL changes recursively when the effective policy changes and disconnects existing Data connections so clients reopen with the new permissions. Changes record the administrator, timestamp, action, and submitted policy in `access_changes`. The automatic reconciliation repairs folder roots and recovers interrupted access updates every 20 minutes. Set `REPAIR_DATA_ACLS=1` to force a full repair.
 
 ### Upgrading from FS_* groups
 

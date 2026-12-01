@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stuck-lehnert/domainshare/internal/config"
+	"github.com/stuck-lehnert/domainshare/internal/reconcile"
 )
 
 func (run *runner) nativeService(name string, args ...string) []string {
@@ -43,7 +44,7 @@ func (run *runner) nativeWorkers(env map[string]string, now time.Time) error {
 	}
 
 	minute := now.Format("2006-01-02T15:04")
-	if now.Minute()%5 == 0 && run.lastReconcile != minute && (run.reconcile == nil || run.reconcile.exited()) {
+	if now.Minute()%reconcile.IntervalMinutes == 0 && run.lastReconcile != minute && (run.reconcile == nil || run.reconcile.exited()) {
 		run.reconcile.stop()
 		child, err := run.launch(env, map[string]string{"RECONCILE_TRIGGER": "automatic"}, run.nativeService("reconcile")...)
 		if err != nil {

@@ -12,6 +12,8 @@ import (
 	"github.com/stuck-lehnert/domainshare/internal/securefile"
 )
 
+const IntervalMinutes = 20
+
 type Options struct {
 	Access        *accesscontrol.Service
 	ReadDirectory func(context.Context, bool) (map[string]accesscontrol.Principal, map[string]accesscontrol.Principal, error)
