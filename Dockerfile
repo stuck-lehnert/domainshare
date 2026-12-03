@@ -1,6 +1,6 @@
 FROM docker.io/smallstep/step-cli:0.31.0 AS step-cli
 
-FROM docker.io/library/golang:1.25-bookworm AS go-build
+FROM docker.io/library/golang:1.27-bookworm AS go-build
 WORKDIR /src
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 COPY go.mod go.sum ./
