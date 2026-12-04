@@ -20,7 +20,7 @@ func (client Client) Authenticate(ctx context.Context, username, password string
 		return Identity{}, ErrAccount
 	}
 
-	workgroup, realm := client.env("WORKGROUP"), client.env("REALM")
+	workgroup, realm := client.env("WORKGROUP"), strings.ToUpper(client.env("REALM"))
 	if workgroup == "" || realm == "" {
 		return Identity{}, ErrAccount
 	}
@@ -38,7 +38,9 @@ func (client Client) Authenticate(ctx context.Context, username, password string
 		if suffix == "" || strings.Contains(suffix, "@") || fold(suffix) == fold(workgroup) || strings.IndexFunc(suffix, unicode.IsSpace) >= 0 {
 			return Identity{}, ErrAccount
 		}
-		account, principal, enterprise = local, name, true
+		// In an enterprise principal, the first @ belongs to the UPN and
+		// the second selects the AD realm independently of krb5.conf.
+		account, principal, enterprise = local, name+"@"+realm, true
 	default:
 		principal = account + "@" + realm
 	}

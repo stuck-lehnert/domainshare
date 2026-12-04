@@ -156,9 +156,10 @@ resolve_share_groups_from_sids() {
 }
 
 render_krb5_conf() {
+  local kerberos_realm="${REALM^^}"
   cat > "${KRB5_CONFIG:-/etc/krb5.conf}" <<EOF
 [libdefaults]
- default_realm = ${REALM}
+ default_realm = ${kerberos_realm}
  dns_lookup_realm = false
  dns_lookup_kdc = true
  rdns = false
@@ -166,14 +167,14 @@ render_krb5_conf() {
  forwardable = true
 
 [realms]
- ${REALM} = {
+ ${kerberos_realm} = {
   kdc = ${DOMAIN}
   admin_server = ${DOMAIN}
  }
 
 [domain_realm]
- .${DOMAIN} = ${REALM}
- ${DOMAIN} = ${REALM}
+ .${DOMAIN} = ${kerberos_realm}
+ ${DOMAIN} = ${kerberos_realm}
 EOF
 }
 

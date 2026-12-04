@@ -311,7 +311,7 @@ class DomainAuthenticationTests(unittest.TestCase):
         result = web_ui.authenticate_user('alice','password')
         self.assertEqual(result,{'sub':'EXAMPLE\\alice','sid':'S-1-5-21-1-2-3-1100','uid':11100,'role':'user'})
 
-    @mock.patch.dict(os.environ, {'WORKGROUP':'EXAMPLE','REALM':'EXAMPLE.COM','DOMAIN':'example.com','DOMAIN_ADMINS_SID':'S-1-5-21-1-2-3-512'})
+    @mock.patch.dict(os.environ, {'WORKGROUP':'EXAMPLE','REALM':'example.com','DOMAIN':'example.com','DOMAIN_ADMINS_SID':'S-1-5-21-1-2-3-512'})
     @mock.patch('app.web_ui.subprocess.run')
     def test_login_formats_resolve_the_same_identity_and_role(self, run):
         for name in ('alice','EXAMPLE\\alice','example\\alice','alice@example.com','alice@EXAMPLE.COM'):
@@ -328,7 +328,7 @@ class DomainAuthenticationTests(unittest.TestCase):
                 value = web_ui.authenticate_user(name,'password')
                 self.assertEqual(value['sub'],'EXAMPLE\\alice')
                 self.assertEqual(value['role'],'user')
-                self.assertEqual(run.call_args_list[0].args[0],['kinit','-C','-E','--',name] if '@' in name else ['kinit','--','alice@EXAMPLE.COM'])
+                self.assertEqual(run.call_args_list[0].args[0],['kinit','-C','-E','--',f'{name}@EXAMPLE.COM'] if '@' in name else ['kinit','--','alice@EXAMPLE.COM'])
                 self.assertEqual(run.call_args_list[2 if '@' in name else 1].args[0],['wbinfo','--name-to-sid','EXAMPLE\\alice'])
         run.reset_mock()
         for name in ('alice@EXAMPLE','OTHER\\alice','MSOL_sync@example.com','krbtgt@example.com','alice@','@example.com','alice@@example.com','EXAMPLE\\alice@example.com'):
@@ -350,7 +350,7 @@ class DomainAuthenticationTests(unittest.TestCase):
                 result=web_ui.authenticate_user(upn,'password')
                 self.assertEqual(result['sub'],'EXAMPLE\\alice')
                 self.assertEqual(result['role'],'user')
-                self.assertEqual(run.call_args_list[0].args[0],['kinit','-C','-E','--',upn])
+                self.assertEqual(run.call_args_list[0].args[0],['kinit','-C','-E','--',f'{upn}@EXAMPLE.COM'])
                 self.assertEqual(run.call_args_list[2].args[0],['wbinfo','--name-to-sid','EXAMPLE\\alice'])
                 self.assertEqual(run.call_args_list[1].kwargs['env']['LC_ALL'],'C')
                 self.assertFalse(os.path.exists(run.call_args_list[1].args[0][2]))

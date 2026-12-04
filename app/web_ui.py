@@ -361,7 +361,7 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, str]]:
         return None
 
     workgroup = os.environ["WORKGROUP"]
-    realm = os.environ["REALM"]
+    realm = os.environ["REALM"].upper()
     is_upn = "\\" not in qualified
     if "\\" in qualified:
         domain_name, account = qualified.split("\\", 1)
@@ -376,7 +376,8 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, str]]:
         # names the domain controller; WORKGROUP is only for DOMAIN\user logins.
         if not principal_realm or principal_realm.casefold() == workgroup.casefold() or any(char.isspace() for char in principal_realm):
             return None
-        principal = qualified
+        # kinit -E treats the first @ as part of the UPN.
+        principal = f"{qualified}@{realm}"
     if not account or any(char in account for char in "@\\/") or is_excluded_user(account):
         return None
     canonical_name = f"{workgroup}\\{account}"
