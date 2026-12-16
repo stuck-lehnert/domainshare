@@ -175,10 +175,11 @@ progress { width: 100%; }
 .portal-main { max-width: 1600px; margin: auto; padding: 1.5rem 2rem 3rem; }
 .portal-search {
   position: sticky; top: 0; z-index: 3;
-  display: grid; grid-template-columns: minmax(0,1fr) 190px auto; gap: .6rem;
+  display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: .6rem;
   margin-bottom: 1rem; padding: .5rem 0; background: #fff;
 }
 .portal-search input { padding: .65rem; }
+.portal-search .icon-button { min-width: 2.8rem; }
 .portal-workspace { display: grid; grid-template-columns: 220px minmax(0,1fr); align-items: start; gap: 1.5rem; }
 .portal-filters {
   position: sticky; top: calc(var(--portal-search-height, 0px) + .5rem); z-index: 2;
@@ -188,8 +189,8 @@ progress { width: 100%; }
 .portal-filters h2 { margin: 0; }
 .portal-results { min-width: 0; --portal-cover: var(--portal-search-height, 0px); }
 .portal-results :is(button, a) { scroll-margin-top: calc(var(--portal-cover) + .5rem); }
-.portal-view-options { display: flex; justify-content: end; gap: .3rem; margin-bottom: 1rem; }
-.portal-view-options button[aria-pressed="true"] { background: #ddd; border-color: #111; font-weight: bold; }
+.portal-view-options { display: flex; gap: .3rem; }
+.portal-view-options button[aria-pressed="true"] { background: #ddd; border-color: #111; }
 .document-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(220px,1fr)); gap: 1rem; }
 .document-card { min-width: 0; border: 1px solid #aaa; background: #fff; overflow: hidden; }
 .document-open { display: block; width: 100%; padding: 0; border: 0; background: #fff; text-align: left; white-space: normal; }
@@ -280,20 +281,19 @@ mark { background: #fff0a0; color: #111; }
 #document-pdf-viewer, #document-office-viewer { display: block; width: 100%; height: 100%; border: 0; }
 @media (max-width: 950px) {
   .portal-workspace { grid-template-columns: 1fr; gap: 1rem; }
-  .portal-filters { top: var(--portal-search-height, 0px); grid-template-columns: repeat(3,minmax(0,1fr)); gap: .6rem; }
+  .portal-filters { top: var(--portal-search-height, 0px); grid-template-columns: repeat(4,minmax(0,1fr)); gap: .6rem; }
   .portal-filters h2 { display: none; }
   .portal-filters button { grid-column: 1/-1; }
   .portal-results { --portal-cover: calc(var(--portal-search-height, 0px) + var(--portal-filter-height, 0px)); }
+}
+@media (max-width: 700px) {
+  .portal-filters { grid-template-columns: repeat(2, minmax(0,1fr)); }
 }
 @media (max-width: 600px) {
   .portal-header, .portal-main { padding: 1rem; }
   .portal-header { align-items: start; }
   .portal-header > div { justify-content: flex-end; flex-wrap: wrap; gap: .5rem; }
   .portal-header #session-user { max-width: 150px; }
-  .portal-search { grid-template-columns: minmax(0,1fr) auto; }
-  .portal-query { grid-column: 1/-1; }
-  .portal-filters { grid-template-columns: repeat(2, minmax(0,1fr)); align-items: end; }
-  .portal-filters button { grid-column: auto; white-space: normal; }
   .document-grid { grid-template-columns: 1fr; }
   .document-thumbnail { height: 240px; }
   .document-list .document-card { flex-wrap: wrap; }

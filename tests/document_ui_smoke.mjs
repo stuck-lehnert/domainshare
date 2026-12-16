@@ -143,7 +143,10 @@ try {
  await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===1);
  assert.match(await page.locator('.document-card').innerText(),/Rechnung Oktober/);
  assert.equal(await page.locator('.document-card').innerText().then(text=>text.includes('FINANZ742')),false);
- await page.locator('#search-scope').selectOption('content');
+ await page.locator('.portal-filters #search-scope').selectOption('content');
+ await page.getByRole('button',{name:'Suchen',exact:true}).click();
+ await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===1);
+ assert.equal(new URL(page.url()).searchParams.get('scope'),'content');
  await page.locator('[data-document]').click();
  await page.locator('#document-dialog').waitFor({state:'visible'});
  assert.equal(await page.locator('.document-text, #document-content').count(),0);
@@ -284,6 +287,13 @@ try {
    const filters=document.querySelector('.portal-filters').getBoundingClientRect();
    return scrollY>=600&&Math.abs(search.top)<1&&filters.top>=search.bottom-1&&filters.bottom<=innerHeight;
   });
+  const controls=await page.locator('#document-search :is(input, button)').evaluateAll(elements=>elements.map(element=>{
+   const {top,left,right,height}=element.getBoundingClientRect();
+   return {top,left,right,height,label:element.getAttribute('aria-label'),hasIcon:!!element.querySelector('svg')};
+  }));
+  assert.deepEqual(controls.slice(1).map(({label,hasIcon})=>[label,hasIcon]),[['Suchen',true],['Liste',true],['Kacheln',true]]);
+  assert.ok(controls.every(({top,left,right,height},index)=>Math.abs(top-controls[0].top)<1&&height>0&&right<=width&&
+   (index===0||left>=controls[index-1].right)),'Search controls must share one row at '+width);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
  }
  await page.setViewportSize({width:1500,height:1050});
