@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	catalogVersion  = 3
+	catalogVersion  = 4
 	maxText         = 2 * 1024 * 1024
 	visibleName     = `lower(name) <> 'thumbs.db' AND name NOT GLOB '~$*'`
 	visibleDocument = `lower(d.name) <> 'thumbs.db' AND d.name NOT GLOB '~$*'`
-	contentTypes    = `'.docx','.odp','.odt','.pdf','.pptx'`
+	mailTypes       = `'.eml','.emlx','.msg'`
+	contentTypes    = `'.docx','.odp','.odt','.pdf','.pptx',` + mailTypes
 	imageTypes      = `'.bmp','.jpeg','.jpg','.png','.tif','.tiff','.webp'`
 )
 
@@ -37,8 +38,10 @@ func contentType(s string) bool {
 	case ".pdf", ".docx", ".odp", ".odt", ".pptx":
 		return true
 	}
-	return false
+	return mailType(s)
 }
+
+func mailType(s string) bool { return s == ".eml" || s == ".emlx" || s == ".msg" }
 
 func imageType(s string) bool {
 	switch s {
@@ -163,14 +166,17 @@ func ensureCatalog(ctx context.Context, db *sql.DB) error {
 		if version >= catalogVersion { // Another process completed migration.
 			return nil
 		}
+		if version == 3 {
+			// Reset existing mail rows using the old FTS triggers. Their bodies
+			// were excluded from FTS, even if a legacy catalog had stored text.
+			_, err := conn.ExecContext(ctx, queueExistingMail+dropContentSearch+contentSearchView+contentSearchTriggers+catalogVersionDDL)
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, baseCatalogDDL); err != nil {
 			return err
 		}
 
-		const dropDerived = `
-DROP TRIGGER IF EXISTS document_insert;
-DROP TRIGGER IF EXISTS document_update;
-DROP TRIGGER IF EXISTS document_delete;
+		const dropDerived = dropContentSearch + `
 DROP TRIGGER IF EXISTS document_name_insert;
 DROP TRIGGER IF EXISTS document_name_update;
 DROP TRIGGER IF EXISTS document_name_delete;
@@ -179,8 +185,7 @@ DROP TRIGGER IF EXISTS document_count_update;
 DROP TRIGGER IF EXISTS document_count_delete;
 DROP TABLE IF EXISTS document_fts;
 DROP TABLE IF EXISTS document_names_fts;
-DROP TABLE IF EXISTS document_counts;
-DROP VIEW IF EXISTS document_search_content;`
+DROP TABLE IF EXISTS document_counts;`
 		if _, err := conn.ExecContext(ctx, dropDerived); err != nil {
 			return err
 		}
@@ -197,6 +202,9 @@ DROP VIEW IF EXISTS document_search_content;`
 				return err
 			}
 		}
+		if _, err := conn.ExecContext(ctx, queueExistingMail); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, searchCatalogDDL); err != nil {
 			return err
 		}
@@ -209,8 +217,7 @@ INSERT INTO document_names_fts(rowid,terms,source_key,type_key)
  SELECT rowid,document_name_terms(name),'s'||lower(hex(source_id)),'t'||lower(hex(extension))
  FROM documents WHERE `+visibleName+`;
 INSERT INTO document_counts SELECT source_id,extension,state,count(*)
- FROM documents WHERE `+visibleName+` GROUP BY source_id,extension,state;
-PRAGMA user_version=3;`)
+ FROM documents WHERE `+visibleName+` GROUP BY source_id,extension,state;`+catalogVersionDDL)
 		return err
 	})
 }
@@ -280,15 +287,15 @@ func (row catalogRow) openCurrent(source Source) (*os.File, error) {
 	return file, nil
 }
 
-func (service Service) currentDocument(ctx context.Context, identity directory.Identity, id string, withBody bool) (catalogRow, Source, *os.File, error) {
+func (service Service) authorizedDocument(ctx context.Context, identity directory.Identity, id string, withBody bool) (catalogRow, Source, error) {
 	tx, err := service.Catalog.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return catalogRow{}, Source{}, nil, err
+		return catalogRow{}, Source{}, err
 	}
 	defer tx.Rollback()
 	sources, err := service.allowedSourcesInCatalog(ctx, identity, false, tx)
 	if err != nil {
-		return catalogRow{}, Source{}, nil, err
+		return catalogRow{}, Source{}, err
 	}
 
 	var row catalogRow
@@ -299,16 +306,23 @@ func (service Service) currentDocument(ctx context.Context, identity directory.I
 	}
 	err = tx.QueryRowContext(ctx, `SELECT `+columns+` FROM documents d WHERE d.id=?`, id).Scan(targets...)
 	if errors.Is(err, sql.ErrNoRows) {
-		return catalogRow{}, Source{}, nil, os.ErrNotExist
+		return catalogRow{}, Source{}, os.ErrNotExist
 	}
 	if err != nil {
-		return catalogRow{}, Source{}, nil, err
+		return catalogRow{}, Source{}, err
 	}
 	source, ok := sources[row.SourceID]
 	if !ok {
-		return catalogRow{}, Source{}, nil, os.ErrNotExist
+		return catalogRow{}, Source{}, os.ErrNotExist
 	}
+	return row, source, nil
+}
 
+func (service Service) currentDocument(ctx context.Context, identity directory.Identity, id string, withBody bool) (catalogRow, Source, *os.File, error) {
+	row, source, err := service.authorizedDocument(ctx, identity, id, withBody)
+	if err != nil {
+		return catalogRow{}, Source{}, nil, err
+	}
 	file, err := row.openCurrent(source)
 	return row, source, file, err
 }

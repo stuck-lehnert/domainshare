@@ -23,6 +23,7 @@ type Source struct {
 	Label string `json:"label"`
 	root  string
 	owner *int
+	write bool
 }
 
 func directChild(root, path string) (string, bool) {
@@ -62,10 +63,12 @@ func (service Service) allowedSourcesInCatalog(ctx context.Context, identity dir
 		return allowed, nil
 	}
 
-	rows, err := policy.QueryContext(ctx, `SELECT s.objectGUID,s.shareName,s.path
+	rows, err := policy.QueryContext(ctx, `SELECT s.objectGUID,s.shareName,s.path,coalesce((
+		SELECT level FROM folder_permissions WHERE folderId=s.objectGUID AND kind='user' AND principalId=?
+	),0)
 		FROM shares s WHERE s.isActive=1 AND (? OR EXISTS (
 			SELECT 1 FROM folder_permissions p WHERE p.folderId=s.objectGUID AND p.kind='user' AND p.principalId=? AND p.level>=1
-		))`, identity.Admin(), identity.SID)
+		))`, identity.SID, identity.Admin(), identity.SID)
 	if err != nil {
 		return nil, err
 	}
@@ -73,11 +76,12 @@ func (service Service) allowedSourcesInCatalog(ctx context.Context, identity dir
 	data := make(map[string]Source)
 	for rows.Next() {
 		var id, name, path string
-		if err := rows.Scan(&id, &name, &path); err != nil {
+		var level int
+		if err := rows.Scan(&id, &name, &path, &level); err != nil {
 			return nil, err
 		}
 		if root, ok := directChild(service.DataRoot, path); ok {
-			source := Source{ID: "data:" + id, Label: name, Kind: "data", root: root}
+			source := Source{ID: "data:" + id, Label: name, Kind: "data", root: root, write: identity.Admin() || level >= 2}
 			data[source.ID] = source
 			if live {
 				allowed[source.ID] = source
@@ -116,12 +120,13 @@ func (service Service) allowedSourcesInCatalog(ctx context.Context, identity dir
 		case "data":
 			// Old index paths must match the current policy path exactly.
 			if folder, ok := data[source.ID]; ok && source.root == folder.root {
+				source.write = folder.write
 				allowed[source.ID] = source
 			}
 		case "private":
 			path, safe := directChild(service.PrivateRoot, source.root)
 			if sid == identity.SID && identity.UID != nil && safe && strings.HasPrefix(source.ID, "private:") {
-				source.root, source.owner = path, identity.UID
+				source.root, source.owner, source.write = path, identity.UID, true
 				allowed[source.ID] = source
 			}
 		}

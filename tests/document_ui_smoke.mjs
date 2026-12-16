@@ -43,7 +43,7 @@ function viewerPdf() {
 }
 const pdf=viewerPdf();
 const csrfToken='fixture-session-bound-csrf';
-let role='user', loggedIn=true, deniedId='', pendingRequests=[], errors=[], cursorMode=false, cursorRequests=[];
+let role='user', loggedIn=true, deniedId='', pendingRequests=[], errors=[], cursorMode=false, cursorRequests=[], failLastBatch=false;
 const browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_EXECUTABLE_PATH?{executablePath:process.env.CHROMIUM_EXECUTABLE_PATH}:{})});
 try {
  const page=await browser.newPage({viewport:{width:1500,height:1050}});
@@ -74,8 +74,12 @@ try {
     assert.ok(['','test-cursor-40','test-cursor-80'].includes(cursor),'Unexpected page cursor');
     const start=cursor?Number(cursor.split('-').at(-1)):0;
     const hasMore=start+40<rows.length;
-    body={...body,items:rows.slice(start,start+40),total:hasMore?start+41:rows.length,totalExact:!hasMore,
-     hasMore,nextCursor:hasMore?`test-cursor-${start+40}`:null};
+    if (start===80 && failLastBatch) {
+     failLastBatch=false;status=503;body={error:'Ergebnisse vorübergehend nicht verfügbar'};
+    } else {
+     body={...body,items:rows.slice(start,start+40),total:hasMore?start+41:rows.length,totalExact:!hasMore,
+      hasMore,nextCursor:hasMore?`test-cursor-${start+40}`:null};
+    }
    }
   }else if(url.pathname.startsWith('/api/documents/')){
    const parts=url.pathname.split('/'),row=fixtures.find(row=>row.id===parts[3]);
@@ -131,7 +135,7 @@ try {
  assert.equal(await page.locator('#admin-link').isHidden(),true);
  assert.equal(await page.locator('nav a[href^="/admin"]').count(),0);
  assert.equal(await page.locator('#source-filter').textContent().then(text=>text.includes('Mein Private-Ordner')),true);
- assert.match(await page.locator('#index-progress').innerText(),/1 Datei/);
+ assert.equal(await page.locator('#result-summary, #index-progress, .portal-pagination').count(),0);
  assert.equal(await page.locator('.document-excerpt').count(),0);
  assert.equal(await page.locator('#documents').innerText().then(text=>text.includes('Referenz FINANZ742')||text.includes('Projektplan mit Schulung')),false);
  await shot('01-portal-desktop');
@@ -225,6 +229,7 @@ try {
  assert.equal(await page.locator('.document-text, #document-content').count(),0);
  deniedId=fixtures[4].id;
  await page.locator('#document-dialog').waitFor({state:'hidden',timeout:6000});
+ await page.waitForFunction(()=>!location.hash);
  assert.match(await page.locator('#toast').innerText(),/nicht verfügbar/);
  assert.notEqual(await page.evaluate(()=>getComputedStyle(document.documentElement).overflowY),'hidden');
  deniedId=''; await page.locator('#reset-filters').click();await all();
@@ -254,9 +259,10 @@ try {
  await page.mouse.wheel(0,600);await page.waitForTimeout(200);
  assert.equal(await page.evaluate(()=>scrollY),backgroundScroll,'Scrolling past the PDF end must not scroll the background');
  await shot('05-portal-mobile-document');await page.locator('#document-close').click();
+ await page.waitForFunction(()=>!location.hash);
  assert.notEqual(await page.evaluate(()=>getComputedStyle(document.documentElement).overflowY),'hidden');
  assert.equal(await page.evaluate(()=>scrollY),backgroundScroll,'Closing must preserve the original scroll position');
- await page.mouse.move(200,300);await page.mouse.wheel(0,300);
+ await page.mouse.move(200,600);await page.mouse.wheel(0,300);
  await page.waitForFunction(before=>scrollY>before,backgroundScroll);
  await page.evaluate(()=>window.scrollTo(0,0));
  await page.locator('#logout').click();await page.locator('#login-view').waitFor({state:'visible'});
@@ -264,30 +270,43 @@ try {
  await page.locator('#login-form input[name=password]').fill('password');
  await page.locator('#login-form button').click();await all();
  assert.equal(await page.locator('#admin-link').isHidden(),true);
- // Cursor pages work in both directions; changing any filter starts at page 1.
- cursorMode=true;
+ // Scroll appends cursor batches and preserves the controls at different viewport sizes.
+ cursorMode=true;failLastBatch=true;
  for(let index=0;index<85;index++)fixtures.push({...fixtures[0],id:(1000+index).toString(16).padStart(32,'0'),name:`Cursor742 ${String(index).padStart(3,'0')}.pdf`,path:`Cursor742 ${index}.pdf`,hasPreview:false});
  await page.locator('#search-query').fill('Cursor742');
  await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===40&&document.querySelector('.document-card h2')?.textContent==='Cursor742 000.pdf');
- assert.equal(await page.locator('#result-summary').innerText(),'Mindestens 41 Dateien');
- await page.locator('#next-page').click();
- await page.waitForFunction(()=>document.querySelector('.document-card h2')?.textContent==='Cursor742 040.pdf');
+ const firstCard=await page.locator('.document-card').first().elementHandle();
+ for(const [width,height] of [[1500,1050],[390,844],[844,390]]){
+  await page.setViewportSize({width,height});
+  await page.evaluate(()=>window.scrollTo(0,600));
+  await page.waitForFunction(()=>{
+   const search=document.querySelector('#document-search').getBoundingClientRect();
+   const filters=document.querySelector('.portal-filters').getBoundingClientRect();
+   return scrollY>=600&&Math.abs(search.top)<1&&filters.top>=search.bottom-1&&filters.bottom<=innerHeight;
+  });
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+ }
+ await page.setViewportSize({width:1500,height:1050});
+ const scrollToEnd=()=>page.evaluate(()=>window.scrollTo(0,document.documentElement.scrollHeight));
+ await scrollToEnd();
+ await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===80);
  assert.equal(cursorRequests.at(-1).cursor,'test-cursor-40');
- await page.locator('#next-page').click();
- await page.waitForFunction(()=>document.querySelector('.document-card h2')?.textContent==='Cursor742 080.pdf');
- assert.equal(await page.locator('#documents .document-card').count(),5);
- assert.equal(await page.locator('#next-page').isDisabled(),true);
- assert.equal(await page.locator('#result-summary').innerText(),'85 Dateien');
- await page.locator('#previous-page').click();
- await page.waitForFunction(()=>document.querySelector('.document-card h2')?.textContent==='Cursor742 040.pdf');
- assert.equal(cursorRequests.at(-1).cursor,'test-cursor-40');
+ assert.equal(await firstCard.evaluate(node=>node.isConnected),true);
+ await scrollToEnd();
+ await page.locator('#retry-search').waitFor({state:'visible'});
+ assert.equal(await page.locator('.document-card').count(),80);
+ await page.locator('#retry-search').click();
+ await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===85);
+ assert.equal(cursorRequests.at(-1).cursor,'test-cursor-80');
+ assert.equal(await page.locator('.document-card h2').last().textContent(),'Cursor742 084.pdf');
+ assert.equal(new URL(page.url()).searchParams.has('cursor'),false);
  await page.locator('#type-filter').selectOption('pdf');
- await page.waitForFunction(()=>document.querySelector('.document-card h2')?.textContent==='Cursor742 000.pdf');
+ await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===40&&scrollY===0);
  assert.equal(cursorRequests.at(-1).cursor,'');
- await page.locator('#next-page').click();
- await page.waitForFunction(()=>document.querySelector('.document-card h2')?.textContent==='Cursor742 040.pdf');
+ await scrollToEnd();
+ await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===80);
  await page.locator('#sort-filter').selectOption('oldest');
- await page.waitForFunction(()=>document.querySelector('.document-card h2')?.textContent==='Cursor742 000.pdf');
+ await page.waitForFunction(()=>document.querySelectorAll('.document-card').length===40&&scrollY===0);
  assert.equal(cursorRequests.at(-1).cursor,'');
  await page.evaluate(()=>window.scrollTo(0,0));
  await page.screenshot({path:path.join(out,'07-cursor-search.png'),fullPage:false});
@@ -298,6 +317,6 @@ try {
  assert.equal(await page.locator('#admin-link').isVisible(),true);
  assert.ok(pendingRequests.includes('FINANZ742')&&pendingRequests.includes('SCANLIVE742'));
  assert.deepEqual(errors,[]);
- console.log('PASS: user login, admin separation, live content search, own-private filter, cursor pagination and reset, exact/lower-bound counts, preview/download links, OCR refresh, revocation, grid/list, desktop/mobile, PDF page fit and header actions, portrait/landscape image fitting.');
+ console.log('PASS: user login, admin separation, live content search, own-private filter, infinite scroll, error retry, filter reset, sticky controls, preview/download links, OCR refresh, revocation, grid/list, desktop/mobile, PDF page fit and header actions, portrait/landscape image fitting.');
  console.log('Screenshots: '+out);
 } finally {await browser.close();}

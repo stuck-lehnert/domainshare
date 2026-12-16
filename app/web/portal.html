@@ -23,7 +23,6 @@
   <div id="portal-view" hidden>
     <header class="portal-header"><a href="/" class="portal-brand">DomainShare</a><div><span id="session-user"></span><a href="/admin/overview" id="admin-link" hidden>Verwaltung</a><button id="logout" class="link-button">Abmelden</button></div></header>
     <main class="portal-main">
-      <header class="page-head"><div><h1>Dateien</h1><p>Dokumente finden und durchsuchen.</p></div></header>
       <form id="document-search" class="portal-search" role="search">
         <label class="portal-query"><span class="sr-only">Dateien durchsuchen</span><input id="search-query" type="search" placeholder="Dateiname oder Inhalt durchsuchen…" autocomplete="off"></label>
         <label><span class="sr-only">Suchbereich</span><select id="search-scope"><option value="all">Name und Inhalt</option><option value="name">Nur Dateiname</option><option value="content">Nur Inhalt</option></select></label>
@@ -38,17 +37,19 @@
           <button type="button" id="reset-filters">Filter zurücksetzen</button>
         </aside>
         <section class="portal-results" aria-label="Suchergebnisse">
-          <div class="portal-results-head"><p id="result-summary" role="status">Dateien werden geladen…</p><div class="portal-view-options" role="group" aria-label="Ansicht"><button type="button" id="view-grid" aria-pressed="true">Kacheln</button><button type="button" id="view-list" aria-pressed="false">Liste</button></div></div>
-          <p id="index-progress" class="muted" role="status" hidden></p>
-          <p id="search-error" class="error" role="alert" hidden></p>
+          <div class="portal-view-options" role="group" aria-label="Ansicht"><button type="button" id="view-grid" aria-pressed="true">Kacheln</button><button type="button" id="view-list" aria-pressed="false">Liste</button></div>
           <div id="documents" class="document-grid"></div>
-          <div class="portal-pagination"><button type="button" id="previous-page" disabled>Zurück</button><span id="page-label"></span><button type="button" id="next-page" disabled>Weiter</button></div>
+          <div id="search-empty" class="portal-empty" hidden><h2>Keine Dateien gefunden</h2><p>Suchbegriff oder Filter ändern.</p></div>
+          <div id="search-end" aria-hidden="true"></div>
+          <p id="search-loading" class="muted" role="status" hidden>Dateien werden geladen…</p>
+          <p id="search-error" class="error" role="alert" hidden></p>
+          <button type="button" id="retry-search" hidden>Erneut versuchen</button>
         </section>
       </div>
     </main>
   </div>
   <dialog id="document-dialog" class="document-dialog" aria-labelledby="document-title">
-    <header class="document-dialog-head"><div><h2 id="document-title"></h2><p id="document-location" class="muted"></p></div><div class="row-actions"><a id="document-download" class="button icon-button" aria-label="Herunterladen" title="Herunterladen" download></a><button type="button" id="document-close" class="icon-button" aria-label="Schließen" title="Schließen"></button></div></header>
+    <header class="document-dialog-head"><div><h2 id="document-title"></h2><p id="document-location" class="muted"></p></div><div class="row-actions"><button type="button" id="document-edit" hidden>Bearbeiten</button><button type="button" id="document-copy-link" class="icon-button" aria-label="Link kopieren" title="Link kopieren"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13.5a4 4 0 0 0 5.7 0l3.8-3.8A4 4 0 0 0 13.8 4l-2.2 2.2m2.4 4.3a4 4 0 0 0-5.7 0l-3.8 3.8a4 4 0 0 0 5.7 5.7l2.2-2.2"/></svg></button><a id="document-download" class="button icon-button" aria-label="Herunterladen" title="Herunterladen" download></a><button type="button" id="document-close" class="icon-button" aria-label="Schließen" title="Schließen"></button></div></header>
     <div class="document-detail"><div id="document-preview" class="document-preview"></div></div>
   </dialog>
   <div id="toast" class="toast" role="status" hidden></div>

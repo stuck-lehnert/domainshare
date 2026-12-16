@@ -1,0 +1,42 @@
+services:
+  management:
+    environment:
+      OFFICE_INTERNAL_URL: http://euro-office
+      OFFICE_WOPI_URL: https://${OFFICE_HOSTNAME:?Set OFFICE_HOSTNAME}:8443
+      OFFICE_EDIT_ENABLED: ${OFFICE_EDIT_ENABLED:-false}
+    networks:
+      default: {}
+      office:
+        aliases:
+          - ${OFFICE_HOSTNAME:?Set OFFICE_HOSTNAME}
+
+  euro-office:
+    image: ghcr.io/euro-office/documentserver:v9.3.8
+    restart: unless-stopped
+    environment:
+      WOPI_ENABLED: "true"
+      JWT_ENABLED: "true"
+      EXAMPLE_ENABLED: "false"
+      ALLOW_PRIVATE_IP_ADDRESS: "true"
+      NODE_EXTRA_CA_CERTS: /run/domainshare/office-ca.pem
+    volumes:
+      - euro_office_cache:/var/lib/euro-office/documentserver
+      - euro_office_runtime:/var/www/euro-office/Data
+      - euro_office_postgresql:/var/lib/postgresql
+      - type: bind
+        source: ${OFFICE_CA_FILE:?Set OFFICE_CA_FILE to the PEM trust chain}
+        target: /run/domainshare/office-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - office
+
+networks:
+  office:
+    internal: true
+
+volumes:
+  euro_office_cache:
+  euro_office_runtime:
+  euro_office_postgresql:

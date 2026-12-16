@@ -1,7 +1,5 @@
 package documents
 
-// The catalog keeps the Python v3 on-disk schema, including FTS5, indexes,
-// and triggers. The native opener only rebuilds derived state on older versions.
 const baseCatalogDDL = `
 CREATE TABLE IF NOT EXISTS document_sources (
             id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL,
@@ -38,12 +36,42 @@ CREATE TABLE IF NOT EXISTS document_activity (
         );
 `
 
-const searchCatalogDDL = `
-CREATE VIEW document_search_content AS
-            SELECT rowid,name,path,CASE WHEN extension IN ('.docx','.odp','.odt','.pdf','.pptx') THEN body ELSE '' END body,
-                   's'||lower(hex(source_id)) source_key, 't'||lower(hex(extension)) type_key
-            FROM documents WHERE lower(name) <> 'thumbs.db' AND name NOT GLOB '~$*';
+const catalogVersionDDL = `PRAGMA user_version=4;`
 
+const queueExistingMail = `
+UPDATE documents SET body='',state='pending',pages=0,attempts=0,retry_at=0,indexed_at=0
+WHERE extension IN (` + mailTypes + `) AND ` + visibleName + `;`
+
+const dropContentSearch = `
+DROP TRIGGER IF EXISTS document_insert;
+DROP TRIGGER IF EXISTS document_update;
+DROP TRIGGER IF EXISTS document_delete;
+DROP VIEW IF EXISTS document_search_content;`
+
+const contentSearchView = `
+CREATE VIEW document_search_content AS
+            SELECT rowid,name,path,CASE WHEN extension IN (` + contentTypes + `) THEN body ELSE '' END body,
+                   's'||lower(hex(source_id)) source_key, 't'||lower(hex(extension)) type_key
+            FROM documents WHERE lower(name) <> 'thumbs.db' AND name NOT GLOB '~$*';`
+
+const contentSearchTriggers = `
+CREATE TRIGGER document_insert AFTER INSERT ON documents BEGIN
+                INSERT INTO document_fts(rowid,name,path,body,source_key,type_key) SELECT new.rowid,new.name,new.path,CASE WHEN new.extension IN (` + contentTypes + `) THEN new.body ELSE '' END,'s'||lower(hex(new.source_id)),'t'||lower(hex(new.extension)) WHERE lower(new.name) <> 'thumbs.db' AND new.name NOT GLOB '~$*';
+             END;
+
+CREATE TRIGGER document_delete AFTER DELETE ON documents BEGIN
+                    INSERT INTO document_fts(document_fts,rowid,name,path,body,source_key,type_key)
+                        SELECT 'delete',old.rowid,old.name,old.path,CASE WHEN old.extension IN (` + contentTypes + `) THEN old.body ELSE '' END,'s'||lower(hex(old.source_id)),'t'||lower(hex(old.extension)) WHERE lower(old.name) <> 'thumbs.db' AND old.name NOT GLOB '~$*';
+                 END;
+
+CREATE TRIGGER document_update AFTER UPDATE OF name,path,body,source_id,extension ON documents BEGIN
+                    INSERT INTO document_fts(document_fts,rowid,name,path,body,source_key,type_key)
+                        SELECT 'delete',old.rowid,old.name,old.path,CASE WHEN old.extension IN (` + contentTypes + `) THEN old.body ELSE '' END,'s'||lower(hex(old.source_id)),'t'||lower(hex(old.extension)) WHERE lower(old.name) <> 'thumbs.db' AND old.name NOT GLOB '~$*';
+
+                INSERT INTO document_fts(rowid,name,path,body,source_key,type_key) SELECT new.rowid,new.name,new.path,CASE WHEN new.extension IN (` + contentTypes + `) THEN new.body ELSE '' END,'s'||lower(hex(new.source_id)),'t'||lower(hex(new.extension)) WHERE lower(new.name) <> 'thumbs.db' AND new.name NOT GLOB '~$*';
+             END;`
+
+const searchCatalogDDL = contentSearchView + `
 CREATE VIRTUAL TABLE document_fts USING fts5(
             name,path,body,source_key,type_key,content='document_search_content',content_rowid='rowid',
             tokenize='unicode61 remove_diacritics 2',prefix='2 3 4');
@@ -91,22 +119,7 @@ CREATE INDEX IF NOT EXISTS document_global_name
 CREATE INDEX IF NOT EXISTS document_global_name_type
                 ON documents(extension,name COLLATE NOCASE,id) WHERE lower(name) <> 'thumbs.db' AND name NOT GLOB '~$*';
 
-CREATE TRIGGER document_insert AFTER INSERT ON documents BEGIN
-                INSERT INTO document_fts(rowid,name,path,body,source_key,type_key) SELECT new.rowid,new.name,new.path,CASE WHEN new.extension IN ('.docx','.odp','.odt','.pdf','.pptx') THEN new.body ELSE '' END,'s'||lower(hex(new.source_id)),'t'||lower(hex(new.extension)) WHERE lower(new.name) <> 'thumbs.db' AND new.name NOT GLOB '~$*';
-             END;
-
-CREATE TRIGGER document_delete AFTER DELETE ON documents BEGIN
-                    INSERT INTO document_fts(document_fts,rowid,name,path,body,source_key,type_key)
-                        SELECT 'delete',old.rowid,old.name,old.path,CASE WHEN old.extension IN ('.docx','.odp','.odt','.pdf','.pptx') THEN old.body ELSE '' END,'s'||lower(hex(old.source_id)),'t'||lower(hex(old.extension)) WHERE lower(old.name) <> 'thumbs.db' AND old.name NOT GLOB '~$*';
-                 END;
-
-CREATE TRIGGER document_update AFTER UPDATE OF name,path,body,source_id,extension ON documents BEGIN
-                    INSERT INTO document_fts(document_fts,rowid,name,path,body,source_key,type_key)
-                        SELECT 'delete',old.rowid,old.name,old.path,CASE WHEN old.extension IN ('.docx','.odp','.odt','.pdf','.pptx') THEN old.body ELSE '' END,'s'||lower(hex(old.source_id)),'t'||lower(hex(old.extension)) WHERE lower(old.name) <> 'thumbs.db' AND old.name NOT GLOB '~$*';
-
-                INSERT INTO document_fts(rowid,name,path,body,source_key,type_key) SELECT new.rowid,new.name,new.path,CASE WHEN new.extension IN ('.docx','.odp','.odt','.pdf','.pptx') THEN new.body ELSE '' END,'s'||lower(hex(new.source_id)),'t'||lower(hex(new.extension)) WHERE lower(new.name) <> 'thumbs.db' AND new.name NOT GLOB '~$*';
-             END;
-
+` + contentSearchTriggers + `
 CREATE TRIGGER document_name_insert AFTER INSERT ON documents BEGIN
                 INSERT INTO document_names_fts(rowid,terms,source_key,type_key) SELECT new.rowid,document_name_terms(new.name),'s'||lower(hex(new.source_id)),'t'||lower(hex(new.extension)) WHERE lower(new.name) <> 'thumbs.db' AND new.name NOT GLOB '~$*';
              END;

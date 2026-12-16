@@ -58,7 +58,8 @@ func (index indexer) runJob(ctx context.Context, row catalogRow, source indexSou
 	}
 	defer os.RemoveAll(workspace)
 
-	if err := index.stageConfig(workspace, config); err != nil {
+	job := extractionJob{workspace: workspace, executable: index.executable, credentials: index.credentials}
+	if err := job.stageConfig(config); err != nil {
 		return nil, err
 	}
 	staged, err := index.stageOriginal(ctx, workspace, source, row)
@@ -69,7 +70,35 @@ func (index indexer) runJob(ctx context.Context, row catalogRow, source indexSou
 		return nil, err
 	}
 
-	processErr := index.runHelper(ctx, workspace, config.Timeout)
+	processErr := job.run(ctx, config.Timeout, func() error { return index.cancelled(ctx) })
+	result, err := readExtractionResult(workspace, processErr)
+	if err != nil {
+		return nil, err
+	}
+	if result.Pages < 0 || result.Pages > config.MaxPages {
+		return nil, errors.New("invalid page count from extractor")
+	}
+
+	file, current, err := openFile(source.root, row.Path, nil)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	file.Close()
+	if fingerprint(current) != row.fingerprint {
+		return nil, nil
+	}
+
+	result.preview, err = index.storePreview(workspace, row)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func readExtractionResult(workspace string, processErr error) (*extractionResult, error) {
 	if processErr != nil {
 		var processExit *exec.ExitError
 		if !errors.As(processErr, &processExit) {
@@ -99,31 +128,17 @@ func (index indexer) runJob(ctx context.Context, row catalogRow, source indexSou
 	if processErr != nil {
 		return nil, processErr
 	}
-	if result.Pages < 0 || result.Pages > config.MaxPages {
-		return nil, errors.New("invalid page count from extractor")
-	}
-
-	file, current, err := openFile(source.root, row.Path, nil)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	file.Close()
-	if fingerprint(current) != row.fingerprint {
-		return nil, nil
-	}
-
-	result.preview, err = index.storePreview(workspace, row)
-	if err != nil {
-		return nil, err
-	}
 	return &result, nil
 }
 
-func (index indexer) stageConfig(workspace string, config extractionConfig) error {
-	file, err := os.OpenFile(filepath.Join(workspace, "config.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+type extractionJob struct {
+	workspace, executable string
+	credentials           credentials
+	input                 *os.File
+}
+
+func (job extractionJob) stageConfig(config extractionConfig) error {
+	file, err := os.OpenFile(filepath.Join(job.workspace, "config.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -131,7 +146,7 @@ func (index indexer) stageConfig(workspace string, config extractionConfig) erro
 	if err := json.NewEncoder(file).Encode(config); err != nil {
 		return err
 	}
-	return file.Chown(index.credentials.uid, index.credentials.gid)
+	return file.Chown(job.credentials.uid, job.credentials.gid)
 }
 
 func (index indexer) stageOriginal(ctx context.Context, workspace string, source indexSource, row catalogRow) (bool, error) {
@@ -177,17 +192,20 @@ func (index indexer) stageOriginal(ctx context.Context, workspace string, source
 	return true, target.Chown(index.credentials.uid, index.credentials.gid)
 }
 
-func (index indexer) runHelper(ctx context.Context, workspace string, timeout int) error {
-	if err := index.cancelled(ctx); err != nil {
+func (job extractionJob) run(ctx context.Context, timeout int, check func() error) error {
+	if err := check(); err != nil {
 		return err
 	}
 
-	cmd := exec.Command(index.executable, "document-extract", workspace)
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "HOME=" + workspace,
-		"TMPDIR=" + workspace, "OMP_THREAD_LIMIT=1", "GOMAXPROCS=1"}
+	cmd := exec.Command(job.executable, "document-extract", job.workspace)
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "HOME=" + job.workspace,
+		"TMPDIR=" + job.workspace, "OMP_THREAD_LIMIT=1", "GOMAXPROCS=1"}
+	if job.input != nil {
+		cmd.ExtraFiles = []*os.File{job.input}
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, Pdeathsig: unix.SIGKILL,
-		Credential: &syscall.Credential{Uid: uint32(index.credentials.uid), Gid: uint32(index.credentials.gid), Groups: []uint32{}},
+		Credential: &syscall.Credential{Uid: uint32(job.credentials.uid), Gid: uint32(job.credentials.gid), Groups: []uint32{}},
 	}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -216,7 +234,7 @@ func (index indexer) runHelper(ctx context.Context, workspace string, timeout in
 		case <-deadline.C:
 			return stop(errors.New("Extraction timed out"))
 		case <-ticker.C:
-			if err := index.cancelled(ctx); err != nil {
+			if err := check(); err != nil {
 				return stop(err)
 			}
 		}

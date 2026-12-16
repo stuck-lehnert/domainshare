@@ -232,7 +232,10 @@ func TestCollectorPartialLineRotationAndTruncation(t *testing.T) {
 	dir := t.TempDir()
 	active := filepath.Join(dir, "log.pc01")
 	rotated := active + ".old"
-	line := func(path string) string { return "2026/07/31 12:34:56|alice|192.0.2.5|PC01|Data|pwrite|OK|" + path }
+	now := time.Now().UTC()
+	line := func(path string) string {
+		return now.Format("2006/01/02 15:04:05") + "|alice|192.0.2.5|PC01|Data|pwrite|OK|" + path
+	}
 	first := line("first") + "\r\n"
 	writeLog(t, active, first+line("second"), false)
 	collector := &Collector{Store: store, SourceGlob: filepath.Join(dir, "log.*")}
@@ -271,8 +274,7 @@ func TestCollectorPartialLineRotationAndTruncation(t *testing.T) {
 	if err != nil || len(state) != 1 {
 		t.Fatalf("stale source not removed: %v %v", state, err)
 	}
-	day := time.Date(2026, 7, 31, 0, 0, 0, 0, time.UTC)
-	page, err := store.QueryActivity(t.Context(), day, day, nil, StreamMain)
+	page, err := store.QueryActivity(t.Context(), now, now, nil, StreamMain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,6 +285,70 @@ func TestCollectorPartialLineRotationAndTruncation(t *testing.T) {
 	if !reflect.DeepEqual(paths, []string{"fourth", "new active file", "second", "first"}) || page.Events[2].Source != "log.pc01.old" {
 		t.Fatalf("unexpected rotated/truncated events %+v", page.Events)
 	}
+}
+
+func TestAuditRetentionPreservesRecentHistoryAndRollups(t *testing.T) {
+	db, _ := openTestDB(t)
+	store := initTestStore(t, db)
+	ctx := t.Context()
+	cutoff := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+	makeEvent := func(at time.Time, user, share, path string) Event {
+		return Event{Timestamp: at.Format(secondLayout), IngestedAt: at.Format(secondLayout),
+			User: user, Share: share, Path: path, Action: "write", Result: "OK", Success: true}
+	}
+	old := cutoff.Add(-time.Hour)
+	mustAppend(t, store, []Event{
+		makeEvent(old, "Alice", "Data", "shared file"),
+		makeEvent(old, "ALICE", "DATA", "shared file"),
+		makeEvent(old, "Nina", "Private", "expired private file"),
+		makeEvent(old, "Oliver", "FSLogix", "expired profile"),
+		makeEvent(cutoff, "Alice", "Data", "shared file"),
+		makeEvent(cutoff.Add(time.Hour), "Tina", "FSLogix", "current profile"),
+	}, 6)
+	mustSQL(t, db, "CREATE TABLE unrelated (value TEXT); INSERT INTO unrelated VALUES ('still here');")
+
+	for _, want := range []int{3, 1, 0} {
+		got, err := store.pruneExpired(ctx, cutoff.Unix(), 3)
+		checkCount(t, got, err, want)
+	}
+	for _, stream := range []string{StreamMain, StreamFSLogix} {
+		page, err := store.QueryActivity(ctx, cutoff, cutoff, url.Values{"count": {"1"}, "facets": {"1"}}, stream)
+		if err != nil || len(page.Events) != 1 || page.Matched == nil || *page.Matched != 1 || len(page.Facets.Users) != 1 {
+			t.Fatalf("%s after retention: %+v (%v)", stream, page, err)
+		}
+	}
+	var totals, mappings, paths, expiredPaths int
+	var unrelated string
+	if err := db.QueryRow(`SELECT (SELECT sum(event_count) FROM audit_daily_totals),
+		(SELECT count(*) FROM audit_path_events), (SELECT count(*) FROM audit_paths),
+		(SELECT count(*) FROM audit_paths_fts WHERE audit_paths_fts MATCH 'expired'), (SELECT value FROM unrelated)`).
+		Scan(&totals, &mappings, &paths, &expiredPaths, &unrelated); err != nil ||
+		totals != 2 || mappings != 2 || paths != 2 || expiredPaths != 0 || unrelated != "still here" {
+		t.Fatalf("retained totals=%d mappings=%d paths=%d expired paths=%d unrelated=%q (%v)",
+			totals, mappings, paths, expiredPaths, unrelated, err)
+	}
+}
+
+func TestCollectorSkipsExpiredSourceEventsAndAdvancesOffset(t *testing.T) {
+	db, _ := openTestDB(t)
+	store := initTestStore(t, db)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log.pc01")
+	now := time.Now().UTC()
+	line := func(at time.Time, path string) string {
+		return at.Format("2006/01/02 15:04:05") + "|alice|192.0.2.5|PC01|Data|pwrite|OK|" + path + "\n"
+	}
+	content := line(now.AddDate(0, 0, -91), "old file") + line(now, "recent file")
+	writeLog(t, path, content, false)
+	collector := &Collector{Store: store, SourceGlob: filepath.Join(dir, "log.*")}
+	count, err := collector.CollectOnce(t.Context())
+	checkCount(t, count, err, 1)
+	state, err := store.SourceEntries(t.Context())
+	if err != nil || state[path].Offset != int64(len(content)) {
+		t.Fatalf("offset after expired line: %v (%v)", state, err)
+	}
+	count, err = collector.CollectOnce(t.Context())
+	checkCount(t, count, err, 0)
 }
 
 func TestFailedAppendDoesNotAdvanceOffsets(t *testing.T) {

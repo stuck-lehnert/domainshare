@@ -181,7 +181,7 @@ func TestNativeOfficeAndImageExtraction(t *testing.T) {
 	}
 	config.Extension = ".tiff"
 	result, workspace := runNativeExtractor(t, config, raster.Bytes())
-	if result != (extractionResult{}) {
+	if !reflect.DeepEqual(result, extractionResult{}) {
 		t.Fatalf("image extractor should not extract text: %+v", result)
 	}
 	file, err := os.Open(filepath.Join(workspace, "preview.jpg"))
@@ -252,7 +252,7 @@ for name, options in [('raw', {}), ('compressed', {'compression': 'jpeg'}), ('bi
 			}
 			config := extractionConfig{Extension: ".tiff", Phase: "text", Timeout: 30, MaxPages: 10}
 			result, workspace := runNativeExtractor(t, config, input)
-			if result != (extractionResult{}) {
+			if !reflect.DeepEqual(result, extractionResult{}) {
 				t.Fatalf("TIFF extraction result %+v", result)
 			}
 

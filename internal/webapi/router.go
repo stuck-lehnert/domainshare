@@ -22,6 +22,7 @@ type Router struct {
 	Agent           AgentAPI
 	AgentAdmin      AgentAdmin
 	Documents       DocumentAPI
+	Office          *EuroOffice
 	Admin           http.Handler
 }
 
@@ -51,6 +52,26 @@ func (router Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	editor := uri == OfficeProxyPath || strings.HasPrefix(uri, OfficeProxyPath+"/")
+	if editor || strings.HasPrefix(uri, "/wopi/") || uri == "/api/office" || strings.HasPrefix(uri, "/api/office/") {
+		if router.Office == nil || !configured || !current || !router.ready() {
+			http.NotFound(w, r)
+			return
+		}
+		switch {
+		case editor:
+			if router.Office.SeparateOrigin() {
+				http.NotFound(w, r)
+				return
+			}
+			router.Office.Proxy().ServeHTTP(w, r)
+		case strings.HasPrefix(uri, "/wopi/"):
+			router.Office.WOPI(w, r)
+		default:
+			router.Office.Browser(w, r)
+		}
 		return
 	}
 
@@ -174,6 +195,17 @@ func (router Router) serveAsset(w http.ResponseWriter, r *http.Request, uri stri
 		return
 	}
 	setSecurityHeaders(w.Header(), pdfViewer, cache)
+	if file.name == "portal.html" && router.Office != nil {
+		if router.Office.SeparateOrigin() {
+			policy := w.Header().Get("Content-Security-Policy")
+			origin := router.Office.public.String()
+			policy = strings.Replace(policy, "form-action 'self'", "form-action 'self' "+origin, 1)
+			w.Header().Set("Content-Security-Policy", policy+"; frame-src 'self' "+origin)
+		} else {
+			// A no-referrer policy sends Origin: null on the launch form POST.
+			w.Header().Set("Referrer-Policy", "same-origin")
+		}
+	}
 	w.Header().Set("Content-Type", file.media)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)

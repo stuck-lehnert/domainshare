@@ -44,14 +44,18 @@ type extractionConfig struct {
 	DPI          int    `json:"ocr_dpi"`
 	MaxDimension int    `json:"ocr_max_dimension"`
 	PageTimeout  int    `json:"ocr_page_timeout"`
+	AttachmentID int    `json:"attachment_id,omitempty"`
 }
 
 type extractionResult struct {
-	Body     string `json:"body"`
-	Pages    int    `json:"pages"`
-	NeedsOCR bool   `json:"needsOcr"`
-	Error    string `json:"error,omitempty"`
-	preview  string
+	Body        string           `json:"body"`
+	Pages       int              `json:"pages"`
+	NeedsOCR    bool             `json:"needsOcr"`
+	Error       string           `json:"error,omitempty"`
+	Attachments []MailAttachment `json:"attachments,omitempty"`
+	Mail        *MailView        `json:"mail,omitempty"`
+	Thumbnail   []byte           `json:"thumbnail,omitempty"`
+	preview     string
 }
 
 // RunExtractHelper is exclusively a one-shot subprocess entry point. The
@@ -76,7 +80,25 @@ func RunExtractHelper(workspace string) int {
 
 	result := extractionResult{}
 	if err = extractionSandbox(workspace, config.Timeout); err == nil {
-		result, err = extractDocument(config)
+		if mailType(config.Extension) && (config.Phase == "mail-attachments" || config.Phase == "mail-preview" || config.Phase == "mail-thumbnail") {
+			// The web process passes only the read-only, authorized mail inode.
+			file := os.NewFile(3, "message")
+			switch config.Phase {
+			case "mail-preview":
+				result.Mail, err = extractMailPreview(file, config.Extension)
+			case "mail-thumbnail":
+				var view *MailView
+				view, err = extractMailPreview(file, config.Extension)
+				if err == nil {
+					result.Thumbnail, err = renderMailThumbnail(view)
+				}
+			default:
+				result.Attachments, err = extractMailAttachments(file, config.Extension, config.AttachmentID, "attachment")
+			}
+			file.Close()
+		} else {
+			result, err = extractDocument(config)
+		}
 	}
 	if err != nil {
 		result = extractionResult{Error: limitRunes(err.Error(), 200)}
@@ -143,6 +165,9 @@ func extractDocument(config extractionConfig) (extractionResult, error) {
 	switch {
 	case config.Extension == ".pdf":
 		return extractPDF(config)
+	case mailType(config.Extension):
+		body, err := extractMail("input", config.Extension)
+		return extractionResult{Body: body}, err
 	case contentType(config.Extension):
 		body, err := extractOffice("input")
 		return extractionResult{Body: body}, err

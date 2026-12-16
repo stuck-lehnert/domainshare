@@ -81,6 +81,10 @@ CREATE TRIGGER IF NOT EXISTS audit_paths_insert
 AFTER INSERT ON audit_paths BEGIN
     INSERT INTO audit_paths_fts (rowid, path) VALUES (new.id, new.path);
 END;
+CREATE TRIGGER IF NOT EXISTS audit_paths_delete
+AFTER DELETE ON audit_paths BEGIN
+    INSERT INTO audit_paths_fts (audit_paths_fts, rowid, path) VALUES ('delete', old.id, old.path);
+END;
 CREATE TABLE IF NOT EXISTS audit_path_events (
     path_id INTEGER NOT NULL,
     event_second INTEGER NOT NULL,

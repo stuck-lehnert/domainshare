@@ -117,8 +117,10 @@ func WorkerSnapshot(ctx context.Context, db *sql.DB) (WorkerStatus, error) {
 	status.Online = status.Heartbeat > unixTime()-15
 
 	counts := &status.Counts
-	err = tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(state IN ('ready','name-only')),0),coalesce(sum(state='pending'),0),
-		coalesce(sum(state='ocr'),0),coalesce(sum(state='name-only'),0),coalesce(sum(state='failed' OR attempts>0),0) FROM documents`).
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(sum(amount),0),coalesce(sum(amount) FILTER (WHERE state IN ('ready','name-only','ocr-failed')),0),
+		coalesce(sum(amount) FILTER (WHERE state='pending'),0),coalesce(sum(amount) FILTER (WHERE state='ocr'),0),
+		coalesce(sum(amount) FILTER (WHERE state='name-only'),0),coalesce(sum(amount) FILTER (WHERE state IN ('failed','ocr-failed')),0)
+		+ (SELECT count(*) FROM documents WHERE state='ocr' AND attempts>0) FROM document_counts`).
 		Scan(&counts.Total, &counts.Complete, &counts.Pending, &counts.OCR, &counts.NameOnly, &counts.Errors)
 	if err != nil {
 		return WorkerStatus{}, err
@@ -156,7 +158,8 @@ func WorkerSnapshot(ctx context.Context, db *sql.DB) (WorkerStatus, error) {
 
 	failures, err := tx.QueryContext(ctx, `SELECT d.name,d.path,`+label+`,d.state,d.attempts,d.retry_at
 		FROM documents d JOIN document_sources s ON s.id=d.source_id
-		WHERE d.state='failed' OR d.attempts>0 ORDER BY d.retry_at LIMIT 50`)
+		WHERE d.state IN ('failed','ocr','ocr-failed') AND (d.state<>'ocr' OR d.attempts>0)
+		ORDER BY d.retry_at=0,d.retry_at,d.id LIMIT 50`)
 	if err != nil {
 		return WorkerStatus{}, err
 	}

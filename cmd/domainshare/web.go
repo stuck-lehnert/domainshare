@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net"
 	"net/url"
 	"os"
@@ -33,11 +34,15 @@ func webOrigins(env map[string]string) (webauth.Origins, error) {
 		return webauth.NewOrigins(origins)
 	}
 
+	return webauth.NewOrigins(webOrigin(env))
+}
+
+func webOrigin(env map[string]string) string {
 	host := setting(env, "WEB_HOSTNAME", "localhost")
 	if port := setting(env, "WEB_HTTPS_PORT", "443"); port != "443" {
 		host = net.JoinHostPort(host, port)
 	}
-	return webauth.NewOrigins((&url.URL{Scheme: "https", Host: host}).String())
+	return (&url.URL{Scheme: "https", Host: host}).String()
 }
 
 func directoryClient(env map[string]string) directory.Client {
@@ -91,6 +96,20 @@ func runWeb(ctx context.Context, store *config.Store, address, assets, runRoot s
 	}
 	if address == "" {
 		address = net.JoinHostPort(setting(env, "WEB_BIND_ADDRESS", "0.0.0.0"), env["WEB_BIND_PORT"])
+	}
+	if officeAddress := os.Getenv("OFFICE_PROXY_LISTEN"); router.Office != nil && officeAddress != "" && router.Office.SeparateOrigin() {
+		servers, cancel := context.WithCancel(ctx)
+		defer cancel()
+		results := make(chan error, 2)
+		go func() {
+			results <- webapi.ServeHTTPS(servers, officeAddress, env["WEB_TLS_CERT_FILE"], env["WEB_TLS_KEY_FILE"], router.Office.Proxy())
+		}()
+		go func() {
+			results <- webapi.ServeHTTPS(servers, address, env["WEB_TLS_CERT_FILE"], env["WEB_TLS_KEY_FILE"], router)
+		}()
+		err := <-results
+		cancel()
+		return errors.Join(err, <-results)
 	}
 	return webapi.ServeHTTPS(ctx, address, env["WEB_TLS_CERT_FILE"], env["WEB_TLS_KEY_FILE"], router)
 }
@@ -172,6 +191,37 @@ func configureWeb(ctx context.Context, store *config.Store, snapshot config.Snap
 		},
 	}
 	router.Documents = webapi.DocumentAPI{Sessions: router.Session, Files: service, StateRoot: files.DocumentRoot}
+	public, internal := os.Getenv("OFFICE_PUBLIC_URL"), os.Getenv("OFFICE_INTERNAL_URL")
+	if public != "" || internal != "" {
+		portal := webOrigin(env)
+		if public == "" {
+			public = portal + webapi.OfficeProxyPath
+		}
+		storage := os.Getenv("OFFICE_WOPI_URL")
+		if storage == "" {
+			storage = portal
+		}
+		office, err := webapi.NewEuroOffice(public, internal, storage, portal)
+		if err != nil {
+			return nil, err
+		}
+		office.Auth, office.Files = router.Session, service
+		if os.Getenv("OFFICE_EDIT_ENABLED") == "true" {
+			office.Access = access
+		}
+		officeContext, stopOffice := context.WithCancel(ctx)
+		officeDone := make(chan struct{})
+		go func() {
+			defer close(officeDone)
+			office.Run(officeContext)
+		}()
+		resources = append(resources, func() error {
+			stopOffice()
+			<-officeDone
+			return nil
+		})
+		router.Office = office
+	}
 	router.Agent = webapi.AgentAPI{Tokens: apiTokens, Accounts: client, Files: service, Indexed: router.Documents.ServeIdentity}
 	router.AgentAdmin = webapi.AgentAdmin{Auth: router.Session, API: router.Agent}
 	usage := webapi.UsageScanner{

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -30,6 +31,11 @@ type indexer struct {
 }
 
 var errIndexPaused = errors.New("document index is paused")
+
+const maxOCRAttempts = 3
+
+const queuedDocumentStates = `state IN ('pending','ocr','failed')`
+const queuedMail = `state='pending' AND extension IN (` + mailTypes + `)`
 
 func indexSetting(key string, fallback, minimum, maximum int) int {
 	n, err := strconv.Atoi(os.Getenv(key))
@@ -90,14 +96,12 @@ func RunIndexer(ctx context.Context, options IndexOptions) error {
 	index.log("Watching Data and Private; extraction queue is ready")
 
 	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		index.watch(ctx)
-	}()
+	var workers sync.WaitGroup
+	workers.Go(func() { index.watch(ctx) })
+	workers.Go(func() { index.maintainJournal(ctx) })
 	defer func() {
 		cancel()
-		<-done
+		workers.Wait()
 		cleanup, release := context.WithTimeout(context.Background(), 2*time.Second)
 		defer release()
 		_, _ = db.ExecContext(cleanup, `UPDATE document_worker SET scanning=0,heartbeat=0,current_id='',
@@ -127,6 +131,18 @@ func waitIndex(ctx context.Context, delay time.Duration) {
 
 func (index indexer) start(ctx context.Context) error {
 	return immediate(ctx, index.db, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS document_queue_recent
+			ON documents(state,modified DESC,retry_at) WHERE `+queuedDocumentStates); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS document_mail_queue
+			ON documents(modified DESC,retry_at) WHERE `+queuedMail); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE documents SET state='ocr-failed',retry_at=0
+			WHERE state='ocr' AND attempts>=?`, maxOCRAttempts); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `UPDATE document_worker SET scanning=0,current_id='',
 			state=CASE WHEN paused THEN 'paused' ELSE 'idle' END WHERE id=1`); err != nil {
 			return err
@@ -161,17 +177,33 @@ func (index indexer) processNext(ctx context.Context, preferOCR bool) (bool, err
 		return false, index.workerState(ctx, "paused", "")
 	}
 
-	priority := "CASE d.state WHEN 'pending' THEN 0 WHEN 'ocr' THEN 1 ELSE 2 END"
+	states := [3]string{"pending", "ocr", "failed"}
 	if preferOCR {
-		priority = "CASE d.state WHEN 'ocr' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END"
+		states[0], states[1] = states[1], states[0]
 	}
 
 	var row catalogRow
 	var source indexSource
 	targets := append(row.columns(), &source.id, &source.kind, &source.label, &source.root, &source.sid)
-	err = index.db.QueryRowContext(ctx, `SELECT `+documentColumns+`,s.id,s.kind,s.label,s.root,s.owner_sid FROM documents d
-		JOIN document_sources s ON s.id=d.source_id WHERE d.state IN ('pending','ocr','failed') AND d.retry_at<=?
-		ORDER BY `+priority+`,d.modified DESC LIMIT 1`, unixTime()).Scan(targets...)
+	now := unixTime()
+	err = sql.ErrNoRows
+	if !preferOCR {
+		// Make mail previews available even when older PDF/Office jobs fill
+		// the queue. The regular queue still gets its scheduled turn.
+		err = index.db.QueryRowContext(ctx, `SELECT `+documentColumns+`,s.id,s.kind,s.label,s.root,s.owner_sid
+			FROM documents d INDEXED BY document_mail_queue JOIN document_sources s ON s.id=d.source_id
+			WHERE d.`+queuedMail+` AND d.retry_at<=?
+			ORDER BY d.modified DESC LIMIT 1`, now).Scan(targets...)
+	}
+	for _, state := range states {
+		if !errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		err = index.db.QueryRowContext(ctx, `SELECT `+documentColumns+`,s.id,s.kind,s.label,s.root,s.owner_sid
+			FROM documents d INDEXED BY document_queue_recent JOIN document_sources s ON s.id=d.source_id
+			WHERE d.`+queuedDocumentStates+` AND d.state=? AND d.retry_at<=?
+			ORDER BY d.modified DESC LIMIT 1`, state, now).Scan(targets...)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, index.workerState(ctx, "idle", "")
 	}
@@ -267,12 +299,16 @@ func (index indexer) processNext(ctx context.Context, preferOCR bool) (bool, err
 }
 
 func (index indexer) finishFailure(ctx context.Context, db sqlExecer, row catalogRow, source indexSource, phase string, problem error) error {
-	state := "failed"
-	if phase == "ocr" {
-		state = "ocr"
-	}
+	state, event, logMessage := "failed", "failed", "Extraction deferred"
 	attempts := row.Attempts + 1
 	retry := unixTime() + float64(min(3600, 30<<min(attempts, 7)))
+	if phase == "ocr" {
+		state = "ocr"
+		if attempts >= maxOCRAttempts {
+			state, event, retry = "ocr-failed", "ocr-failed", 0
+			logMessage = "OCR stopped after repeated failures"
+		}
+	}
 	updated, err := db.ExecContext(ctx, `UPDATE documents SET state=?,attempts=?,retry_at=? WHERE id=? AND fingerprint=?`,
 		state, attempts, retry, row.ID, row.fingerprint)
 	if err != nil {
@@ -281,8 +317,8 @@ func (index indexer) finishFailure(ctx context.Context, db sqlExecer, row catalo
 	if n, _ := updated.RowsAffected(); n == 0 {
 		return nil
 	}
-	index.log("Extraction deferred for %s: %v", row.ID, problem)
-	return workerEvent(ctx, db, "failed", row.Path, source.displayLabel(), "", problem.Error())
+	index.log("%s for %s: %v", logMessage, row.ID, problem)
+	return workerEvent(ctx, db, event, row.Path, source.displayLabel(), "", problem.Error())
 }
 
 func (index indexer) finishJob(ctx context.Context, db sqlExecer, row catalogRow, source indexSource, result *extractionResult) error {

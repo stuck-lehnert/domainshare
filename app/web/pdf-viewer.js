@@ -6,9 +6,12 @@ function configureViewer(event) {
   if (event.detail?.source !== window) return;
   const options = window.PDFViewerApplicationOptions;
   const app = window.PDFViewerApplication;
-  const file = new URLSearchParams(location.search).get("file") || "";
-  const match = file.match(/^\/api\/documents\/([a-f0-9]{32})\/content(?:\?v=[a-f0-9]{16})?$/);
-  if (!match) history.replaceState({}, "", location.pathname + "?file=");
+  const query = new URLSearchParams(location.search);
+  const file = query.get("file") || "";
+  const original = file.match(/^\/api\/documents\/([a-f0-9]{32})\/content(?:\?v=[a-f0-9]{16})?$/);
+  const attachment = file.match(/^(\/api\/documents\/[a-f0-9]{32}\/attachments\/[1-9][0-9]{0,3}\?v=[a-f0-9]{16})&preview=1$/);
+  const downloadURL = original ? `/api/documents/${original[1]}/download` : attachment?.[1];
+  if (!downloadURL) history.replaceState({}, "", location.pathname + "?file=");
   options.setAll({
     defaultUrl: "", disablePreferences: true, disableHistory: true,
     localeProperties: {lang: "de"}, viewerCssTheme: 1,
@@ -19,10 +22,10 @@ function configureViewer(event) {
   });
   // Downloads use the original endpoint and its fresh access checks.
   const download = async () => {
-    if (!match) return;
+    if (!downloadURL) return;
     const link = document.createElement("a");
-    link.href = `/api/documents/${match[1]}/download`;
-    link.download = app._docFilename || "";
+    link.href = downloadURL;
+    link.download = (attachment && query.get("name")) || app._docFilename || "";
     document.body.append(link); link.click(); link.remove();
   };
   app.download = app.save = app.downloadOrSave = download;
@@ -33,7 +36,7 @@ function configureViewer(event) {
   };
   const open = app.open.bind(app);
   app.open = async args => {
-    if (!match || args?.url !== file) return;
+    if (!downloadURL || args?.url !== file) return;
     try { await open(args); }
     catch (error) {
       // PDF.js already shows these loading errors. Revocation is handled by

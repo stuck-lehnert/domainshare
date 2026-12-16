@@ -168,6 +168,23 @@ The mutation endpoints under `/admin/api/` manage Data access, restore retained 
 - TLS handshakes run in bounded connection workers, outside the accept loop, with a five-second timeout. Request I/O also has a timeout.
 - Responses set HSTS, a restrictive Content Security Policy, clickjacking protection, and MIME sniffing protection. APIs and ordinary UI assets use no-store caching; pinned Typst compiler/font assets use immutable long-term caching.
 
+### Euro-Office
+
+The optional `docker-compose.office.yml` adds a pinned Euro-Office Document Server on an internal Docker network. The browser reaches the editor and its WebSocket through `/office/` on the DomainShare HTTPS origin. DomainShare authenticates requests to that path, strips its session credentials before proxying, and passes document-scoped WOPI credentials to the editor. The editor uses the site's TLS certificate and shares the browser origin with the portal.
+
+Add the overlay to the existing project's `.env` and set `OFFICE_HOSTNAME` to the configured DomainShare HTTPS hostname. `OFFICE_CA_FILE` is an absolute host path to the public PEM trust chain that Euro-Office should use to reach DomainShare. Set `OFFICE_EDIT_ENABLED=true` to allow users with change rights to edit files.
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml:docker-compose.office.yml
+OFFICE_HOSTNAME=files.example.test
+OFFICE_CA_FILE=/var/lib/domainshare/office-ca.pem
+OFFICE_EDIT_ENABLED=true
+```
+
+Run `docker compose up -d euro-office` and `./setup` from the existing checkout. Keep the existing Compose project name. The editor uses separate persistent volumes for active documents, proof keys and its PostgreSQL database. Schedule management or editor updates outside active editing sessions so collaborators can save and close their documents first.
+
+The file details URL uses `/#/documents/<id>`. A recipient signs in normally and needs their own access to the file. Office previews are available for formats announced by the document server. The editor saves DOCX, XLSX, PPTX, ODT, ODS and ODP in their original format. Each WOPI editing session creates Microsoft Office and LibreOffice owner files alongside the original. DomainShare releases them on unlock or lease expiry and rejects saves over a concurrently changed original.
+
 ### HTTPS and certificate management
 
 The HTTP onboarding step accepts only an ACME directory URL without credentials, a hostname and an optional PEM root CA upload. Its setup code cannot access the HTTPS configuration API. HTTP rejects login, AD settings, backup settings and every administrative action. After onboarding, ordinary HTTP requests redirect to HTTPS; the ACME challenge route remains available for renewals. Challenges are forwarded to a loopback-only responder.

@@ -150,6 +150,7 @@ func (c *Collector) CollectOnce(ctx context.Context) (int, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cutoff := retentionCutoff(time.Now())
 	state, err := c.Store.SourceEntries(ctx)
 	if err != nil {
 		return 0, err
@@ -210,7 +211,7 @@ func (c *Collector) CollectOnce(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		path := candidate.path
-		found, entry, err := readNewEvents(ctx, path, state[path], byInode, suffixes)
+		found, entry, err := readNewEvents(ctx, path, state[path], byInode, suffixes, cutoff)
 		if err != nil {
 			c.logf("Unable to read %s: %v", path, err)
 			continue
@@ -221,7 +222,7 @@ func (c *Collector) CollectOnce(ctx context.Context) (int, error) {
 	return c.Store.AppendBatch(ctx, events, updates, seen)
 }
 
-func readNewEvents(ctx context.Context, path string, previous Source, byInode map[int64]Source, suffixes []string) ([]Event, Source, error) {
+func readNewEvents(ctx context.Context, path string, previous Source, byInode map[int64]Source, suffixes []string, cutoff int64) ([]Event, Source, error) {
 	// Nonblocking open also protects against a file being replaced with a FIFO
 	// between the directory scan and open. The target must still be regular.
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -267,7 +268,13 @@ func readNewEvents(ctx context.Context, path string, previous Source, byInode ma
 		}
 		offset += int64(len(line))
 		if event, ok := parseLine(strings.ToValidUTF8(line, "\uFFFD"), path, time.Now(), suffixes); ok {
-			events = append(events, event)
+			at, err := eventTime(event.Timestamp)
+			if err != nil {
+				return nil, Source{}, err
+			}
+			if unixSecond(at) >= cutoff {
+				events = append(events, event)
+			}
 		}
 	}
 	return events, Source{Inode: inode, Offset: offset}, nil
@@ -288,6 +295,8 @@ func (c *Collector) Run(ctx context.Context) error {
 	}
 	interval = max(minimumPoll, interval)
 	c.logf("Watching %s; storing events in SQLite", c.glob())
+	var nextRetention time.Time
+	var expiredTotal int
 	for ctx.Err() == nil {
 		count, err := c.CollectOnce(ctx)
 		if count != 0 {
@@ -303,7 +312,27 @@ func (c *Collector) Run(ctx context.Context) error {
 		if backfilled != 0 {
 			continue
 		}
-		timer := time.NewTimer(interval)
+		delay := interval
+		if now := time.Now(); err == nil && !now.Before(nextRetention) {
+			removed, pruneErr := c.Store.pruneExpired(ctx, retentionCutoff(now), retentionBatchSize)
+			expiredTotal += removed
+			switch {
+			case pruneErr != nil:
+				if ctx.Err() == nil {
+					c.logf("Audit retention failed: %v", pruneErr)
+				}
+				nextRetention = now.Add(time.Minute)
+			case removed == retentionBatchSize:
+				delay = min(interval, 250*time.Millisecond)
+			default:
+				if expiredTotal != 0 {
+					c.logf("Expired %d audit event(s) older than %d days", expiredTotal, retentionDays)
+					expiredTotal = 0
+				}
+				nextRetention = now.Add(retentionInterval)
+			}
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

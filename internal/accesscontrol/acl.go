@@ -357,3 +357,24 @@ func (m *Mutation) PrepareDataRestore(ctx context.Context, target trash.DataRest
 	}
 	return m.cfg.ACLWriter.SetACLFD(ctx, target.Source, d)
 }
+
+// PrepareOfficeFile applies the same managed ACL as a new Data file. The
+// caller holds the reconciliation lock through authorization and publication.
+func (m *Mutation) PrepareOfficeFile(ctx context.Context, folderID string, target *os.File) error {
+	var active bool
+	if err := m.db.QueryRowContext(ctx, `SELECT isActive FROM shares WHERE objectGUID=?`, folderID).Scan(&active); err != nil {
+		return err
+	}
+	if !active || m.cfg.ACLWriter == nil {
+		return Invalid("Dokument erfordert einen aktiven verwalteten Datenordner")
+	}
+	levels, err := effectiveLevels(ctx, m.db, folderID)
+	if err != nil {
+		return err
+	}
+	descriptor, err := sambaacl.NewDescriptor(levels, m.cfg.AdminSID, sambaacl.Options{})
+	if err != nil {
+		return err
+	}
+	return m.cfg.ACLWriter.SetACLFD(ctx, target, descriptor)
+}

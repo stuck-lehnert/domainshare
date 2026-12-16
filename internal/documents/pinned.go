@@ -13,7 +13,8 @@ import (
 )
 
 func excludedName(name string) bool {
-	return strings.EqualFold(name, "thumbs.db") || strings.HasPrefix(name, "~$")
+	return strings.EqualFold(name, "thumbs.db") || strings.HasPrefix(name, "~$") ||
+		(strings.HasPrefix(name, ".~lock.") && strings.HasSuffix(name, "#"))
 }
 
 func pathParts(path string) ([]string, error) {

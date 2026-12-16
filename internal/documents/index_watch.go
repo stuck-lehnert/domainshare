@@ -175,16 +175,16 @@ func (index indexer) watch(ctx context.Context) {
 			for id := range sources {
 				rescan[id] = true
 			}
-			nextScan = now.Add(time.Duration(indexSetting("DOCUMENT_SCAN_SECONDS", 30, 2, 3600)) * time.Second)
 		}
 
+		needsFullScan := false
 		changed := make(map[watchPath]bool)
 		if watcher != nil {
 			events, err := watcher.events()
 			if err != nil {
 				index.log("File event read failed: %v", err)
 				watcher = nil // File descriptor is closed by defer.
-				nextScan = time.Time{}
+				needsFullScan = true
 			}
 			for _, event := range events {
 				switch {
@@ -193,7 +193,8 @@ func (index indexer) watch(ctx context.Context) {
 				case event.source != "":
 					rescan[event.source] = true
 				default:
-					nextSources, nextScan = time.Time{}, time.Time{}
+					nextSources = time.Time{}
+					needsFullScan = true
 				}
 			}
 		}
@@ -221,6 +222,11 @@ func (index indexer) watch(ctx context.Context) {
 			if err := discoverFile(ctx, index.db, source, event.relative, 0); err != nil && ctx.Err() == nil {
 				index.log("Catalog file event failed for %s: %v", event.source, err)
 			}
+		}
+		if needsFullScan {
+			nextScan = time.Time{}
+		} else if full {
+			nextScan = time.Now().Add(time.Duration(indexSetting("DOCUMENT_SCAN_SECONDS", 30, 2, 3600)) * time.Second)
 		}
 		if watcher == nil {
 			waitIndex(ctx, 500*time.Millisecond)
