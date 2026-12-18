@@ -25,6 +25,36 @@ let nextCursor = "", firstPageSignature = null, loadedContinuation = false;
 let detailRequest = null, mailRequest = null;
 let officeExtensions = new Set(), officeRequest = null, officeOrigin = "";
 const mailExtensions = new Set(["eml", "emlx", "msg"]);
+const fileTypeIcons = new Map();
+for (const [name, extensions] of [
+  ["python", ["py", "pyw", "pyi", "pyx"]],
+  ["javascript", ["js", "jsx", "mjs", "cjs"]],
+  ["typescript", ["ts", "tsx", "mts", "cts"]],
+  ["console", ["sh", "bash", "zsh", "fish", "bat", "cmd"]],
+  ["powershell", ["ps1", "psd1", "psm1"]],
+  ["go", ["go"]], ["rust", ["rs"]], ["java", ["java", "class", "jar"]],
+  ["c", ["c", "h"]], ["cpp", ["cc", "cpp", "cxx", "hpp", "hxx"]], ["csharp", ["cs", "csproj"]],
+  ["ruby", ["rb", "erb"]], ["php", ["php", "phtml"]],
+  ["html", ["html", "htm", "xhtml"]], ["css", ["css", "scss", "sass", "less"]],
+  ["json", ["json", "jsonc", "jsonl"]], ["xml", ["xml", "xsd", "xsl", "xslt"]], ["yaml", ["yaml", "yml"]],
+  ["markdown", ["md", "markdown", "mdx"]], ["pdf", ["pdf"]],
+  ["word", ["doc", "docx", "docm", "dot", "dotx", "odt", "rtf"]],
+  ["table", ["xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "ods", "csv", "tsv"]],
+  ["powerpoint", ["ppt", "pptx", "pptm", "pps", "ppsx", "odp"]],
+  ["email", mailExtensions],
+  ["image", ["avif", "bmp", "gif", "heic", "ico", "jpeg", "jpg", "png", "psd", "svg", "tif", "tiff", "webp"]],
+  ["audio", ["aac", "flac", "m4a", "mp3", "ogg", "opus", "wav"]],
+  ["video", ["avi", "m4v", "mkv", "mov", "mp4", "mpeg", "webm", "wmv"]],
+  ["zip", ["7z", "bz2", "gz", "rar", "tar", "tgz", "xz", "zip"]],
+  ["database", ["db", "mdb", "sql", "sqlite", "sqlite3"]],
+  ["3d", ["3ds", "dwf", "dwg", "dxf", "ifc", "obj", "skp", "stl", "stp", "step"]],
+]) {
+  for (const extension of extensions) fileTypeIcons.set(extension, name);
+}
+const fileNameIcons = new Map([
+  ["makefile", "makefile"], ["gnumakefile", "makefile"],
+  ["readme", "readme"], ["readme.md", "readme"], ["readme.txt", "readme"], ["readme.rst", "readme"],
+]);
 // Require a letter, while allowing extensions such as 7z, library-ms and c++.
 const plausibleFileExtension = /^(?=.*\p{L})[\p{L}\p{N}][\p{L}\p{N}\p{M}_+-]*$/u;
 const pageSize = 40;
@@ -188,14 +218,20 @@ async function loadDocuments({append = false, background = false} = {}) {
 function documentCard(row) {
   return `<article class="document-card">
     <button type="button" class="document-open" data-document="${esc(row.id)}" aria-label="Öffnen: ${esc(row.name)}">
+      <span class="document-list-icon">${documentTypeIcon(row)}</span>
       <div class="document-thumbnail">${cardPreview(row)}</div>
       <div class="document-description"><h2 title="${esc(row.name)}">${esc(row.name)}</h2><p class="document-path" title="${esc(row.path)}">${esc(row.path)}</p></div>
     </button><footer><span title="${esc(row.source)}">${esc(row.kind === "private" ? "Private" : row.source)} · ${sizeLabel(row.size)}<small>${modifiedLabel(row.modified)} UTC</small></span><a class="button icon-button" href="/api/documents/${row.id}/download" download="${esc(row.name)}" aria-label="Herunterladen: ${esc(row.name)}" title="Herunterladen">${icon("download")}</a></footer>
   </article>`;
 }
 
+function documentTypeIcon(row) {
+  const name = fileNameIcons.get(row.name.toLowerCase()) || fileTypeIcons.get(row.extension) || "document";
+  return `<svg class="document-type-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#file-icon-${name}"/></svg>`;
+}
+
 function cardPreview(row) {
-  const placeholder = `<div class="document-placeholder">${icon("file")}<span>${esc((row.extension || "Datei").toUpperCase())}</span></div>`;
+  const placeholder = `<div class="document-placeholder">${documentTypeIcon(row)}<span>${esc((row.extension || "Datei").toUpperCase())}</span></div>`;
   if (row.hasPreview) return `<img src="/api/documents/${row.id}/preview?v=${row.version}" loading="lazy" alt="">`;
   if (row.extension === "msg") {
     return placeholder + `<img src="/api/documents/${row.id}/mail-thumbnail?v=${row.version}" loading="lazy" decoding="async" class="mail-thumbnail" alt="">`;

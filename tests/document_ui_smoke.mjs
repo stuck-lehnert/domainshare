@@ -220,9 +220,24 @@ try {
  await page.locator('#reset-filters').click();await all();
  await page.locator('#view-list').click();
  assert.equal(await page.locator('#documents').evaluate(element=>element.classList.contains('document-list')),true);
+ assert.equal(await page.locator('.document-thumbnail').first().isHidden(),true);
+ const listIcons=()=>page.locator('.document-list-icon use').evaluateAll(elements=>elements.map(element=>{
+  const {width,height}=element.getBBox();
+  return {symbol:element.getAttribute('href'),visible:width>0&&height>0};
+ }));
+ const expectListIcons=async names=>assert.deepEqual(await listIcons(),names.map(name=>({symbol:'#file-icon-'+name,visible:true})));
+ await expectListIcons(['pdf','word','document','table','pdf']);
  assert.equal(await page.locator('.document-excerpt').count(),0);
  assert.equal(await page.locator('#documents').innerText().then(text=>text.includes('Referenz FINANZ742')||text.includes('Projektplan mit Schulung')),false);
  await shot('03-portal-list');
+ for(const [index,[name,extension]] of [['script.py','py'],['build.js','js'],['README.md','md'],['Makefile',''],['unbekannt.quux','quux']].entries()){
+  fixtures.push({...fixtures[1],id:(100+index).toString(16).padStart(32,'0'),name,extension,path:name,text:'ICONS742'});
+ }
+ await page.locator('#search-query').fill('ICONS742');
+ await page.getByRole('heading',{name:'Makefile',exact:true}).waitFor();
+ await expectListIcons(['python','javascript','readme','makefile','document']);
+ await shot('03b-list-file-icons');
+ fixtures.splice(5);
  // A background OCR completion becomes searchable without reloading.
  fixtures[4].text='Erkanntes Protokoll mit dem Suchwort SCANLIVE742';fixtures[4].snippet=fixtures[4].text;fixtures[4].state='ready';
  await page.locator('#search-query').fill('SCANLIVE742');
